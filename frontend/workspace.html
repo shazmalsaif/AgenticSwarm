@@ -540,6 +540,58 @@
                 </form>
                 <div id="ws-qh-result" class="hidden"></div>
               </div>
+
+              <!-- Repository Code RAG & Pull Request Preview -->
+              <div class="pt-5 border-t border-border-hairline space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-syne text-sm font-bold text-black">
+                      Repository Code RAG &amp; Unified PR Preview
+                    </h3>
+                    <p class="text-[11px] font-mono text-neutral-500 mt-0.5">
+                      Index a GitHub repo to retrieve matching E2E specs &amp; UI components during Triage and Self-Healing.
+                    </p>
+                  </div>
+                  <span id="ws-rag-status-badge"
+                    class="px-2.5 py-1 rounded bg-[#f4f3f1] border border-border-hairline text-[10px] font-mono font-semibold text-neutral-600">
+                    No Repo Indexed
+                  </span>
+                </div>
+
+                <form id="ws-rag-connect-form" class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs font-mono">
+                  <input id="ws-rag-repo-url" type="text" required
+                    placeholder="https://github.com/owner/repo"
+                    class="sm:col-span-6 px-3 py-2 rounded-lg border border-border-hairline bg-[#faf9f7] focus:outline-none focus:border-black">
+                  <input id="ws-rag-branch" type="text" value="main" placeholder="Branch"
+                    class="sm:col-span-2 px-3 py-2 rounded-lg border border-border-hairline bg-[#faf9f7] focus:outline-none focus:border-black">
+                  <select id="ws-rag-framework"
+                    class="sm:col-span-2 px-2.5 py-2 rounded-lg border border-border-hairline bg-[#faf9f7] focus:outline-none focus:border-black">
+                    <option value="playwright" selected>Playwright</option>
+                    <option value="cypress">Cypress</option>
+                    <option value="selenium">Selenium</option>
+                  </select>
+                  <button id="btn-ws-rag-index" type="submit"
+                    class="sm:col-span-2 px-3 py-2 rounded-lg bg-black text-white font-semibold hover:bg-neutral-800 transition-colors whitespace-nowrap">
+                    Index Repo
+                  </button>
+                </form>
+
+                <form id="ws-rag-query-form" class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs font-mono">
+                  <input id="ws-rag-query" type="text" required
+                    placeholder="Search code or broken selector (e.g. #checkout_btn_v1 or navbar)"
+                    class="sm:col-span-7 px-3 py-2 rounded-lg border border-border-hairline bg-[#faf9f7] focus:outline-none focus:border-black">
+                  <button type="submit"
+                    class="sm:col-span-2 px-3 py-2 rounded-lg bg-white border border-border-hairline hover:border-black text-black font-semibold transition-colors whitespace-nowrap">
+                    Retrieve Code
+                  </button>
+                  <button id="btn-ws-rag-pr-preview" type="button"
+                    class="sm:col-span-3 px-3 py-2 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800 transition-colors whitespace-nowrap">
+                    Preview PR Diff
+                  </button>
+                </form>
+
+                <div id="ws-rag-output" class="hidden space-y-3"></div>
+              </div>
             </div>
           </div>
         </div>

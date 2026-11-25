@@ -1280,6 +1280,7 @@ const AgentSwarm = {
       this.bindEvents();
       this.initFromQueryParams();
       this.loadHistory();
+      this.loadConnectedRepositories();
     },
 
     bindEvents() {
@@ -1323,6 +1324,15 @@ const AgentSwarm = {
 
       const quickHealForm = document.getElementById('ws-quick-heal-form');
       quickHealForm?.addEventListener('submit', (e) => this.quickHealLocator(e));
+
+      const ragConnectForm = document.getElementById('ws-rag-connect-form');
+      ragConnectForm?.addEventListener('submit', (e) => this.connectAndIndexRepo(e));
+
+      const ragQueryForm = document.getElementById('ws-rag-query-form');
+      ragQueryForm?.addEventListener('submit', (e) => this.retrieveRepoCode(e));
+
+      const ragPrBtn = document.getElementById('btn-ws-rag-pr-preview');
+      ragPrBtn?.addEventListener('click', () => this.previewRepoPullRequest());
     },
 
     async initFromQueryParams() {
@@ -1686,6 +1696,7 @@ const AgentSwarm = {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             project_id: 'proj-staging-demo',
+            repo_id: this.state.activeRepoId || null,
             target_url: targetUrl,
             objectives,
             persona_count: personaCount,
@@ -2103,6 +2114,8 @@ const AgentSwarm = {
             </span>
           </div>
           <p class="text-neutral-700 font-sans">${escapeHtml(d.root_cause_summary)}</p>
+          ${d.code_root_cause ? `<div class="p-2 rounded bg-white border border-border-hairline text-[11px] text-neutral-700"><strong>Code RAG:</strong> ${escapeHtml(d.code_root_cause)}</div>` : ''}
+          ${(d.target_test_file || d.suspected_source_file) ? `<div class="flex flex-wrap gap-2 text-[10px]">${d.target_test_file ? `<span class="px-2 py-0.5 rounded bg-white border border-border-hairline text-neutral-700">Spec: ${escapeHtml(d.target_test_file)}</span>` : ''}${d.suspected_source_file ? `<span class="px-2 py-0.5 rounded bg-white border border-border-hairline text-neutral-700">Source: ${escapeHtml(d.suspected_source_file)}</span>` : ''}</div>` : ''}
           <div class="text-[11px] text-neutral-500">Verdict: ${escapeHtml(d.verdict)} (Confidence: ${Math.round((d.confidence || 0) * 100)}%)</div>
         </div>
       `;
@@ -2128,6 +2141,7 @@ const AgentSwarm = {
           </div>
           <div class="p-4 space-y-2.5">
             <div class="text-neutral-600 font-sans text-xs">${escapeHtml(s.rationale)}</div>
+            ${(s.target_test_file || s.suspected_source_file) ? `<div class="flex flex-wrap gap-2 text-[10px]">${s.target_test_file ? `<span class="px-2 py-0.5 rounded bg-[#f4f3f1] border border-border-hairline text-neutral-700">Patch Target: ${escapeHtml(s.target_test_file)}</span>` : ''}${s.suspected_source_file ? `<span class="px-2 py-0.5 rounded bg-[#f4f3f1] border border-border-hairline text-neutral-700">Component: ${escapeHtml(s.suspected_source_file)}</span>` : ''}</div>` : ''}
             <div class="p-2.5 rounded bg-red-50 border border-red-200 text-red-900">
               - ${escapeHtml(s.failed_selector)}
             </div>
@@ -2184,6 +2198,7 @@ const AgentSwarm = {
             failed_selector: selector,
             action_description: actionDesc || null,
             target_url: targetUrl,
+            repo_id: this.state.activeRepoId || null,
             dom_excerpt: this.state.currentRun?.config_snapshot?.dom_snapshot || null,
             provider: modelChoice.provider,
             model_name: modelChoice.model_name
@@ -2197,6 +2212,198 @@ const AgentSwarm = {
         this.bindHealingSnippetTabs(resultBox);
       } catch (err) {
         resultBox.innerHTML = `<div class="p-3 rounded bg-red-50 border border-red-200 text-xs font-mono text-red-900">${escapeHtml(err.message)}</div>`;
+      }
+    },
+
+    updateRagBadge(repo) {
+      const badge = document.getElementById('ws-rag-status-badge');
+      if (!badge) return;
+      const summary = repo?.index_summary || {};
+      if (repo && summary.indexed) {
+        badge.className = 'px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-mono font-semibold text-emerald-900';
+        badge.textContent = `Indexed • ${summary.total_chunks || summary.test_files_count || 0} chunks (${summary.storage_backend || 'rag'})`;
+      } else if (repo) {
+        badge.className = 'px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-[10px] font-mono font-semibold text-amber-900';
+        badge.textContent = `Connected • Not indexed`;
+      } else {
+        badge.className = 'px-2.5 py-1 rounded bg-[#f4f3f1] border border-border-hairline text-[10px] font-mono font-semibold text-neutral-600';
+        badge.textContent = 'No Repo Indexed';
+      }
+    },
+
+    async loadConnectedRepositories() {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/repositories`);
+        if (!res.ok) return;
+        const repos = await res.json();
+        if (Array.isArray(repos) && repos.length) {
+          const active = repos.find((r) => r.index_summary?.indexed) || repos[0];
+          this.state.activeRepoId = active.id;
+          this.state.activeRepo = active;
+          const urlInput = document.getElementById('ws-rag-repo-url');
+          if (urlInput && !urlInput.value) urlInput.value = active.repo_url || '';
+          this.updateRagBadge(active);
+        }
+      } catch (_) {}
+    },
+
+    async connectAndIndexRepo(event) {
+      event.preventDefault();
+      const repoUrl = document.getElementById('ws-rag-repo-url')?.value.trim();
+      const branch = document.getElementById('ws-rag-branch')?.value.trim() || 'main';
+      const framework = document.getElementById('ws-rag-framework')?.value || 'playwright';
+      const btn = document.getElementById('btn-ws-rag-index');
+      const out = document.getElementById('ws-rag-output');
+      if (!repoUrl || !out) return;
+
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Indexing...';
+      }
+      out.classList.remove('hidden');
+      out.innerHTML = '<div class="text-xs font-mono text-neutral-500">Connecting &amp; indexing repository files into Hybrid RAG chunks...</div>';
+
+      try {
+        const connRes = await fetch(`${API_BASE_URL}/api/repositories`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: 'proj-staging-demo',
+            repo_url: repoUrl,
+            branch,
+            framework,
+            test_directory: 'e2e'
+          })
+        });
+        const connData = await connRes.json();
+        if (!connRes.ok) throw new Error(formatErrorMessage(connData.detail, 'Failed connecting repository.'));
+
+        const idxRes = await fetch(`${API_BASE_URL}/api/repositories/${encodeURIComponent(connData.id)}/index`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        const idxData = await idxRes.json();
+        if (!idxRes.ok) throw new Error(formatErrorMessage(idxData.detail, 'Failed indexing repository.'));
+
+        this.state.activeRepoId = idxData.id;
+        this.state.activeRepo = idxData;
+        this.updateRagBadge(idxData);
+
+        const sum = idxData.index_summary || {};
+        out.innerHTML = `
+          <div class="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-mono text-emerald-950 space-y-1.5">
+            <div class="font-semibold">${escapeHtml(sum.index_notes || 'Repository indexed successfully.')}</div>
+            <div class="text-[11px] text-emerald-800">
+              Files: ${escapeHtml((sum.indexed_files || []).slice(0, 6).join(', ') || '0')}
+              ${(sum.indexed_files || []).length > 6 ? ` (+${sum.indexed_files.length - 6} more)` : ''}
+            </div>
+          </div>
+        `;
+      } catch (err) {
+        out.innerHTML = `<div class="p-3 rounded bg-red-50 border border-red-200 text-xs font-mono text-red-900">${escapeHtml(err.message)}</div>`;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Index Repo';
+        }
+      }
+    },
+
+    async retrieveRepoCode(event) {
+      event.preventDefault();
+      const queryVal = document.getElementById('ws-rag-query')?.value.trim();
+      const out = document.getElementById('ws-rag-output');
+      if (!queryVal || !out) return;
+
+      out.classList.remove('hidden');
+      if (!this.state.activeRepoId) {
+        out.innerHTML = '<div class="p-3 rounded bg-amber-50 border border-amber-200 text-xs font-mono text-amber-900">Connect and index a repository above first.</div>';
+        return;
+      }
+      out.innerHTML = '<div class="text-xs font-mono text-neutral-500">Running hybrid vector + lexical code retrieval...</div>';
+
+      try {
+        const isSelector = queryVal.startsWith('#') || queryVal.startsWith('.') || queryVal.startsWith('[');
+        const res = await fetch(`${API_BASE_URL}/api/repositories/${encodeURIComponent(this.state.activeRepoId)}/retrieve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: queryVal,
+            failed_selector: isSelector ? queryVal : null,
+            top_k: 4
+          })
+        });
+        const chunks = await res.json();
+        if (!res.ok) throw new Error(formatErrorMessage(chunks.detail, 'Code retrieval failed.'));
+
+        if (!Array.isArray(chunks) || !chunks.length) {
+          out.innerHTML = '<div class="p-3 rounded bg-[#faf9f7] border border-border-hairline text-xs font-mono text-neutral-600">No matching code chunks found.</div>';
+          return;
+        }
+
+        out.innerHTML = chunks.map((ch) => `
+          <div class="rounded-lg border border-border-hairline bg-white overflow-hidden text-xs font-mono">
+            <div class="px-3.5 py-2 bg-[#f4f3f1] border-b border-border-hairline flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-black">${escapeHtml(ch.file_path)}:${escapeHtml(ch.start_line)}-${escapeHtml(ch.end_line)}</span>
+              <div class="flex items-center gap-2 text-[10px]">
+                <span class="px-2 py-0.5 rounded bg-white border border-border-hairline uppercase text-neutral-700">${escapeHtml(ch.chunk_type)}</span>
+                <span class="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold">Score ${(Number(ch.score || 0) * 100).toFixed(0)}%</span>
+              </div>
+            </div>
+            <pre class="p-3 text-[11px] leading-relaxed overflow-x-auto bg-[#faf9f7] text-neutral-800">${escapeHtml(ch.snippet)}</pre>
+          </div>
+        `).join('');
+      } catch (err) {
+        out.innerHTML = `<div class="p-3 rounded bg-red-50 border border-red-200 text-xs font-mono text-red-900">${escapeHtml(err.message)}</div>`;
+      }
+    },
+
+    async previewRepoPullRequest() {
+      const selectorVal = document.getElementById('ws-rag-query')?.value.trim()
+        || document.getElementById('ws-qh-selector')?.value.trim();
+      const out = document.getElementById('ws-rag-output');
+      if (!out) return;
+
+      out.classList.remove('hidden');
+      if (!this.state.activeRepoId) {
+        out.innerHTML = '<div class="p-3 rounded bg-amber-50 border border-amber-200 text-xs font-mono text-amber-900">Connect and index a repository above first.</div>';
+        return;
+      }
+      if (!selectorVal) {
+        out.innerHTML = '<div class="p-3 rounded bg-amber-50 border border-amber-200 text-xs font-mono text-amber-900">Enter a broken selector (e.g. #checkout_btn_v1) in the search box above.</div>';
+        return;
+      }
+
+      out.innerHTML = '<div class="text-xs font-mono text-neutral-500">Generating RAG-guided unified git diff &amp; Pull Request preview...</div>';
+      try {
+        const modelChoice = AgentSwarm.models.parseSelection('ws-model-select', 'ws-custom-model');
+        const res = await fetch(`${API_BASE_URL}/api/repositories/${encodeURIComponent(this.state.activeRepoId)}/pr-preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            failed_selector: selectorVal,
+            provider: modelChoice.provider,
+            model_name: modelChoice.model_name
+          })
+        });
+        const pr = await res.json();
+        if (!res.ok) throw new Error(formatErrorMessage(pr.detail, 'PR preview failed.'));
+
+        out.innerHTML = `
+          <div class="rounded-lg border border-emerald-200 bg-white overflow-hidden text-xs font-mono">
+            <div class="px-4 py-2.5 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-emerald-950">${escapeHtml(pr.pr_title)}</span>
+              <span class="px-2 py-0.5 rounded bg-white border border-emerald-200 text-[10px] text-emerald-900">Branch: ${escapeHtml(pr.proposed_branch)}</span>
+            </div>
+            <div class="p-4 space-y-2.5">
+              ${pr.code_root_cause ? `<div class="text-neutral-700 font-sans text-xs">${escapeHtml(pr.code_root_cause)}</div>` : ''}
+              <pre class="p-3 rounded bg-[#111214] text-emerald-300 text-[11px] overflow-x-auto leading-relaxed">${escapeHtml(pr.unified_diff)}</pre>
+            </div>
+          </div>
+        `;
+      } catch (err) {
+        out.innerHTML = `<div class="p-3 rounded bg-red-50 border border-red-200 text-xs font-mono text-red-900">${escapeHtml(err.message)}</div>`;
       }
     },
 
