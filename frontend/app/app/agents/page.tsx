@@ -229,6 +229,7 @@ export default function AgentsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
                 gap: '10px',
               }}
             >
@@ -270,12 +271,7 @@ export default function AgentsPage() {
         <form
           onSubmit={handleSynthesize}
           noValidate
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'minmax(160px, 1fr) minmax(160px, 1fr) minmax(130px, 0.7fr) auto',
-            gap: '10px',
-            alignItems: 'end',
-          }}
+          className="quick-heal-grid"
         >
           <div className="field-group">
             <label htmlFor="qh-selector">Failed selector</label>
@@ -323,7 +319,7 @@ export default function AgentsPage() {
           </button>
         </form>
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
           <span style={{ fontSize: '12px', color: 'var(--ink-3)' }}>Locator synthesis output</span>
           <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-3)' }}>
             {healSourceNote}

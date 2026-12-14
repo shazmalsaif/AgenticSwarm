@@ -332,19 +332,18 @@ export default function ConsoleOverviewPage() {
           }}
         >
           <h2 style={{ fontSize: '16px' }}>Test Runs</h2>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="toolbar-filter-group">
             <label htmlFor="overview-search" className="sr-only">
               Filter runs
             </label>
             <input
               id="overview-search"
               type="search"
-              className="input"
+              className="input toolbar-search-input"
               autoComplete="off"
               placeholder="Filter by run ID or URL…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              style={{ width: '220px' }}
             />
             <label htmlFor="overview-status-filter" className="sr-only">
               Filter by status
@@ -368,7 +367,7 @@ export default function ConsoleOverviewPage() {
         </div>
 
         <div className="table-wrap" style={{ border: 0 }}>
-          <table>
+          <table className="console-table">
             <thead>
               <tr>
                 <th>Run ID</th>

@@ -192,6 +192,7 @@ export function GlobalOverlays() {
       <dialog
         ref={cmdDialogRef}
         id="cmdk-dialog"
+        className="cmdk-modal"
         aria-labelledby="cmdk-title"
         onClose={closeCmdk}
         onClick={(e) => {
@@ -258,6 +259,7 @@ export function GlobalOverlays() {
       <dialog
         ref={authDialogRef}
         id="auth-dialog"
+        className="auth-modal"
         aria-labelledby="auth-title"
         onClose={closeAuth}
         onClick={(e) => {

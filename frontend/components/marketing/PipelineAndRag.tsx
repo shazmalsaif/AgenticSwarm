@@ -238,10 +238,9 @@ export function PipelineAndRag() {
               <input
                 id="home-rag-input"
                 type="text"
-                className="input mono"
+                className="input mono rag-query-input"
                 autoComplete="off"
                 spellCheck={false}
-                style={{ flex: 1, minWidth: '220px' }}
                 value={ragQuery}
                 onChange={(e) => setRagQuery(e.target.value)}
                 placeholder="Query broken selector, route, or component…"
@@ -260,7 +259,7 @@ export function PipelineAndRag() {
 
             <div
               id="home-rag-results"
-              style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' }}
+              className="rag-results-grid"
             >
               {ragState.results.map((entry) => (
                 <div key={entry.key} className="diff-card">

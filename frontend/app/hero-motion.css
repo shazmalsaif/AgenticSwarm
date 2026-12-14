@@ -1,0 +1,146 @@
+/* Hero motion overlays: lightweight SVG wave pulses + GPU-composited grid beams */
+
+.hero-wave-pulse {
+  opacity: 0.56;
+  animation: heroWaveFlow 10s linear infinite;
+}
+
+.hero-wave-pulse.pulse-1 {
+  opacity: 0.58;
+  animation-duration: 10s;
+}
+
+.hero-wave-pulse.pulse-2 {
+  opacity: 0.5;
+  animation-duration: 13s;
+  animation-delay: -4s;
+}
+
+.hero-wave-pulse.pulse-3 {
+  opacity: 0.38;
+  animation-duration: 16s;
+  animation-delay: -9s;
+}
+
+@keyframes heroWaveFlow {
+  0% {
+    stroke-dashoffset: 1000;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.hero-grid-beam {
+  position: absolute;
+  pointer-events: none;
+  contain: strict;
+  will-change: transform, opacity;
+  opacity: 0;
+}
+
+.hero-grid-beam.beam-h-1 {
+  top: 26%;
+  left: 0;
+  width: 240px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, var(--pulse-teal) 50%, transparent 100%);
+  animation: heroBeamHorizontal 11s linear infinite;
+}
+
+.hero-grid-beam.beam-h-2 {
+  top: 66%;
+  left: 0;
+  width: 200px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, var(--pulse-warm) 50%, transparent 100%);
+  animation: heroBeamHorizontalReverse 14s linear infinite;
+  animation-delay: -5s;
+}
+
+.hero-grid-beam.beam-v-1 {
+  top: 0;
+  left: 34%;
+  width: 1px;
+  height: 180px;
+  background: linear-gradient(180deg, transparent 0%, var(--pulse-teal) 50%, transparent 100%);
+  animation: heroBeamVertical 12s linear infinite;
+  animation-delay: -3s;
+}
+
+@keyframes heroBeamHorizontal {
+  0% {
+    transform: translate3d(-260px, 0, 0);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.45;
+  }
+  85% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(100vw, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes heroBeamHorizontalReverse {
+  0% {
+    transform: translate3d(100vw, 0, 0);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.38;
+  }
+  85% {
+    opacity: 0.38;
+  }
+  100% {
+    transform: translate3d(-220px, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes heroBeamVertical {
+  0% {
+    transform: translate3d(0, -180px, 0);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.36;
+  }
+  85% {
+    opacity: 0.36;
+  }
+  100% {
+    transform: translate3d(0, 680px, 0);
+    opacity: 0;
+  }
+}
+
+/* Pause and hide all line/beam animations when offscreen or motion is paused */
+.hero-section.offscreen .hero-wave-pulse,
+.hero-section.offscreen .hero-grid-beam,
+html[data-motion="paused"] .hero-wave-pulse,
+html[data-motion="paused"] .hero-grid-beam {
+  animation-play-state: paused !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+}
+
+html[data-motion="paused"] .hero-wave-pulse,
+html[data-motion="paused"] .hero-grid-beam {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-wave-pulse,
+  .hero-grid-beam {
+    animation: none !important;
+    animation-play-state: paused !important;
+    opacity: 0 !important;
+    visibility: hidden !important;
+    display: none !important;
+  }
+}

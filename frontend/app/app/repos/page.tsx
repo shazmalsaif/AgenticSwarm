@@ -387,12 +387,7 @@ export default function ReposPage() {
         <form
           onSubmit={handleConnectSubmit}
           noValidate
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'minmax(220px, 2fr) minmax(110px, 0.8fr) minmax(120px, 0.8fr) minmax(110px, 0.8fr) auto',
-            gap: '10px',
-            alignItems: 'end',
-          }}
+          className="repo-connect-grid"
         >
           <div className="field-group">
             <label htmlFor="connect-repo-url">Repository URL</label>
@@ -499,15 +494,7 @@ export default function ReposPage() {
                 </span>
               </div>
 
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                  gap: '8px',
-                  fontSize: '12.5px',
-                  color: 'var(--ink-2)',
-                }}
-              >
+              <div className="repo-meta-grid">
                 <div>
                   Branch: <strong className="mono">{repo.branch}</strong>
                 </div>
@@ -585,7 +572,7 @@ export default function ReposPage() {
               Query indexed specs, components, and API routes by broken selector or symbol.
             </p>
           </div>
-          <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
+          <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)', overflowWrap: 'anywhere' }} translate="no">
             POST /api/repositories/{activeRepoForEndpoint?.id || 'repo_acme'}/retrieve
           </span>
         </div>
@@ -612,10 +599,9 @@ export default function ReposPage() {
           <input
             id="rag-query-input"
             type="text"
-            className="input"
+            className="input rag-query-input"
             autoComplete="off"
             spellCheck={false}
-            style={{ flex: 1, minWidth: '220px' }}
             value={ragQuery}
             onChange={(e) => setRagQuery(e.target.value)}
             placeholder="Search selector, component, or API route…"

@@ -66,7 +66,7 @@ export function MarketingHeader() {
           <div className="header-actions">
             <button
               type="button"
-              className="btn btn-ghost"
+              className="btn btn-ghost header-desktop-only"
               id="btn-open-cmdk-home"
               aria-label="Open command palette"
               onClick={openCmdk}
@@ -78,7 +78,7 @@ export function MarketingHeader() {
 
             <button
               type="button"
-              className="btn btn-ghost"
+              className="btn btn-ghost header-desktop-only"
               id="btn-motion-toggle"
               aria-pressed={motion === 'running'}
               aria-label="Toggle background ambient motion"
@@ -100,7 +100,7 @@ export function MarketingHeader() {
 
             <button
               type="button"
-              className="btn btn-ghost"
+              className="btn btn-ghost header-desktop-only"
               id="btn-open-signin"
               onClick={openAuth}
             >
@@ -110,7 +110,7 @@ export function MarketingHeader() {
             <Link
               href="/app"
               prefetch={true}
-              className="btn btn-primary btn-pill"
+              className="btn btn-primary btn-pill header-workspace-cta"
               onMouseEnter={() => router.prefetch('/app')}
               onFocus={() => router.prefetch('/app')}
             >
@@ -121,18 +121,32 @@ export function MarketingHeader() {
               type="button"
               className="btn btn-icon mobile-menu-btn"
               id="btn-mobile-menu"
-              aria-label="Open navigation menu"
+              aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileOpen}
               aria-controls="mobile-drawer"
               onClick={() => setMobileOpen((prev) => !prev)}
             >
-              {MENU_ICON_SVG}
+              {mobileOpen ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <path d="M18 6L6 18M6 6l12 12" />
+                </svg>
+              ) : (
+                MENU_ICON_SVG
+              )}
             </button>
           </div>
         </div>
       </header>
 
       <div id="scroll-progress-bar" className="scroll-progress-bar booting" aria-hidden="true" />
+
+      {mobileOpen ? (
+        <div
+          className="mobile-drawer-backdrop"
+          aria-hidden="true"
+          onClick={closeMobile}
+        />
+      ) : null}
 
       <div
         id="mobile-drawer"
@@ -151,7 +165,52 @@ export function MarketingHeader() {
         <a href="#api-setup" onClick={closeMobile}>
           API &amp; Setup
         </a>
-        <Link href="/app" onClick={closeMobile}>
+
+        <div className="mobile-drawer-divider" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={() => {
+            closeMobile();
+            openCmdk();
+          }}
+        >
+          <span>Command Palette</span>
+          <span className="kbd-chip" translate="no">
+            ⌘&nbsp;K
+          </span>
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={motion === 'running'}
+          onClick={() => {
+            toggleMotion();
+            closeMobile();
+          }}
+        >
+          <span>Ambient Motion</span>
+          <span className="kbd-chip">{motion === 'running' ? 'On' : 'Off'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            closeMobile();
+            openAuth();
+          }}
+        >
+          <span>{user ? user.email : 'Sign in'}</span>
+          <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)' }}>
+            {user ? 'Account' : 'Auth'}
+          </span>
+        </button>
+
+        <Link
+          href="/app"
+          className="btn btn-primary btn-pill mobile-drawer-cta"
+          onClick={closeMobile}
+        >
           Open Workspace
         </Link>
       </div>

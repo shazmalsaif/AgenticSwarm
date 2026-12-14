@@ -465,7 +465,7 @@ export default function FindingsPage() {
           gap: '12px',
         }}
       >
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div className="findings-filter-row">
           <label htmlFor="finding-status-filter" className="sr-only">
             Filter findings by status
           </label>
@@ -594,6 +594,8 @@ export default function FindingsPage() {
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '8px',
                   marginBottom: '8px',
                 }}
               >

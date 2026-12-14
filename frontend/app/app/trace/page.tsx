@@ -693,7 +693,7 @@ function TraceStudioContent() {
             )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div className="trace-scrubber-row">
             <label htmlFor="trace-scrubber" className="sr-only">
               Trace frame scrubber
             </label>
@@ -707,11 +707,11 @@ function TraceStudioContent() {
                 setTraceStep(Number(e.target.value));
                 setTracePlaying(false);
               }}
-              style={{ flex: 1 }}
+              style={{ flex: '1 1 160px', minWidth: 0 }}
             />
             <span
               className="mono"
-              style={{ fontSize: '12px', color: 'var(--ink-2)' }}
+              style={{ fontSize: '12px', color: 'var(--ink-2)', overflowWrap: 'anywhere' }}
               translate="no"
             >
               {activeStep.locator}
