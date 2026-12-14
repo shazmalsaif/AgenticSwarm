@@ -1,127 +1,183 @@
 # AgentSwarm
 
-AI-powered autonomous browser testing and self-healing platform.
+Autonomous multi-agent browser testing, hybrid code RAG diagnosis, and self-healing QA platform.
 
-AgentSwarm uses AI agents and Playwright to test web applications, detect failures, collect evidence, and suggest repairs for broken test scripts.
+AgentSwarm coordinates specialized AI agents through LangGraph and headless Playwright to explore web applications, capture DOM/console/network/screenshot evidence, trace failures back to source and test files via hybrid code retrieval, and synthesize self-healing locator patches with human-approved GitHub PR previews.
 
 ## Features
 
-- AI-generated test scenarios and user personas
-- Browser automation with Playwright
-- Multi-agent workflow orchestration
-- Bug detection with screenshots, console logs, and network evidence
-- Self-healing suggestions for broken test locators
-- Optional repository analysis and GitHub issue/PR integration
+- **5-Agent LangGraph Pipeline (`backend/app/agent/`)**:
+  - **Planner Agent**: Generates structured end-to-end test scenarios from a target URL and instructions.
+  - **Persona Agent**: Models realistic user behavior and edge-case journeys.
+  - **Navigator Agent**: Executes browser steps via Playwright with live progress streaming.
+  - **Triage Agent**: Analyzes failures using screenshots, DOM snapshots, console logs, and network events.
+  - **Healing Agent**: Proposes resilient replacement locators and diff previews for broken selectors.
+- **Multi-Provider LLM Routing**: Supports Google Gemini (`GOOGLE_API_KEY` / `GEMINI_API_KEY`), OpenRouter (`OPENROUTER_API_KEY`), and OpenAI (`OPENAI_API_KEY`).
+- **Real-Time Browser Execution & Evidence (`backend/app/browser/`)**: Runs headless Chromium via Playwright with Server-Sent Events (SSE) live screenshot streaming, recorded video playback, and structured failure artifacts.
+- **Hybrid Code RAG (`backend/app/rag/`)**: Indexes connected repositories into semantic + lexical/selector chunks (`repository_indexer.py`, `code_retriever.py`) and runs repository-aware root-cause diagnosis (`diagnosis.py`).
+- **GitHub PR Integration (`backend/app/services/github_service.py`)**: Computes line-accurate unified diffs against source/test files and opens Pull Requests only when explicitly approved (`human_approved=True`).
+- **Next.js 16 App Router Console (`frontend/`)**: Marketing landing page (`/`) and 7 workspace views (`/app`, `/app/run`, `/app/trace`, `/app/findings`, `/app/repos`, `/app/agents`, `/app/settings`) featuring Light/Dark mode, `Cmd/Ctrl + K` command palette, JWT authentication, and local demo fallback.
 
-> **Status:** Hackathon project in development. Features may be incomplete.
+## Tech Stack
 
-## Architecture
-
-- **Frontend:** HTML, CSS, JavaScript
-- **Backend:** Python, FastAPI
-- **AI:** Google Gemini API
-- **Agent orchestration:** LangGraph
-- **Browser automation:** Playwright
-- **Database:** PostgreSQL
+| Layer | Technologies |
+| --- | --- |
+| Frontend | Next.js 16 (App Router, Turbopack), React 19, TypeScript |
+| Backend | Python 3.11+, FastAPI, Uvicorn, Pydantic |
+| Agent Orchestration | LangGraph, LangChain |
+| LLM Providers | Google Gemini, OpenRouter, OpenAI |
+| Browser Automation | Playwright (Chromium), SSE live streaming |
+| Database & RAG | PostgreSQL, SQLAlchemy, `pgvector`, Hybrid Code RAG |
+| GitHub & Deployment | PyGithub / `httpx`, Docker, Render (backend), Vercel (frontend) |
 
 ## Repository Structure
 
 ```text
-AgentSwarm/
-├── frontend/           # HTML, CSS, JavaScript dashboard
-├── backend/            # API, agents, and browser runner
-├── README.md
-└── .gitignore
+AgenticSwarm/
+├── frontend/                      # Next.js 16 + TypeScript production web app
+│   ├── app/
+│   │   ├── page.tsx               # Landing page
+│   │   ├── globals.css
+│   │   └── app/                   # Workspace routes (/app, /run, /trace, /findings, /repos, /agents, /settings)
+│   ├── components/                # AppProvider, ConsoleShell, GlobalOverlays, marketing sections
+│   ├── lib/                       # API client, TypeScript types, demo fallback data
+│   ├── .env.example
+│   └── package.json
+├── backend/                       # FastAPI backend & multi-agent runtime
+│   ├── app/
+│   │   ├── main.py                # FastAPI entrypoint, auth & health routes
+│   │   ├── config.py              # Environment & CORS configuration
+│   │   ├── schemas.py
+│   │   ├── auth.py                # JWT authentication helpers
+│   │   ├── agent/                 # planner, persona, navigator, triage, healing agents
+│   │   ├── api/                   # projects, test_runs, findings, repositories routers
+│   │   ├── browser/               # playwright_runner, evidence_collector, trace_manager
+│   │   ├── database/              # SQLAlchemy models & connection
+│   │   ├── rag/                   # repository_indexer, code_retriever, diagnosis
+│   │   └── services/              # github_service, persistence_service, repository_service
+│   ├── .env.example
+│   └── requirements.txt
+├── Dockerfile                     # Container build for FastAPI + Playwright Chromium
+├── .gitignore
+└── README.MD
 ```
+
+## API Overview
+
+| Group | Endpoints |
+| --- | --- |
+| Health & Auth | `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/signup`, `GET /api/auth/me` |
+| Projects | `GET /api/projects`, `POST /api/projects`, `GET/PATCH/DELETE /api/projects/{project_id}` |
+| Test Runs & Streaming | `GET/POST /api/test-runs`, `GET /api/test-runs/models`, `POST /api/test-runs/heal-locator`, `GET /api/test-runs/stream/{stream_id}`, `GET /api/test-runs/stream-state/{stream_id}`, `GET /api/test-runs/videos/{filename}`, `POST /api/test-runs/{run_id}/rerun` |
+| Findings & Healing | `GET/POST /api/findings`, `GET/PATCH/DELETE /api/findings/{finding_id}`, `POST /api/findings/{finding_id}/heal` |
+| Repositories & Hybrid RAG | `GET/POST /api/repositories`, `GET/PATCH/DELETE /api/repositories/{repo_id}`, `POST /api/repositories/{repo_id}/index`, `POST /api/repositories/{repo_id}/retrieve`, `POST /api/repositories/{repo_id}/diagnose`, `POST /api/repositories/{repo_id}/pr-preview`, `POST /api/repositories/{repo_id}/pull-requests` |
 
 ## Getting Started
 
 ### Prerequisites
 
-- Python 3.11+
-- Git
-- A Google Gemini API key for AI-powered features
-- A modern web browser
+- **Python 3.11+**
+- **Node.js 18+** and **npm**
+- **PostgreSQL** (with `pgvector` if using vector storage)
+- **Git**
+- At least one LLM API key (`GOOGLE_API_KEY` / `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`)
 
 ### 1. Clone the Repository
 
 ```bash
-git clone <your-repository-url>
-cd AgentSwarm
+git clone https://github.com/shazmalsaif/AgenticSwarm.git
+cd AgenticSwarm
 ```
 
-### 2. Set Up the Backend
+### 2. Set Up & Run the Backend
 
-```bash
-cd backend
-python -m venv .venv
-```
-
-Activate the virtual environment:
+Create and activate a virtual environment:
 
 **Windows PowerShell**
 
 ```powershell
+cd backend
+python -m venv .venv
 .venv\Scripts\Activate.ps1
 ```
 
-**macOS/Linux**
+**macOS / Linux**
 
 ```bash
+cd backend
+python -m venv .venv
 source .venv/bin/activate
 ```
 
-Install dependencies once `requirements.txt` is available:
+Install Python dependencies and Playwright Chromium:
 
 ```bash
 pip install -r requirements.txt
+playwright install chromium
 ```
 
-Create a `.env` file in the backend directory:
+Create `backend/.env` (using `backend/.env.example` as a starting point):
 
 ```env
+DATABASE_URL=postgresql+psycopg://username:password@localhost:5432/database_name
+SECRET_KEY=replace_with_a_strong_random_secret
+
+# Configure at least one LLM provider key
 GOOGLE_API_KEY=your_gemini_api_key
-DATABASE_URL=your_postgresql_connection_string
+# OPENROUTER_API_KEY=your_openrouter_api_key
+# OPENAI_API_KEY=your_openai_api_key
+
+# Optional: required only for private repos or opening real GitHub PRs
+# GITHUB_TOKEN=your_github_pat
 ```
 
-Run the API when `app/main.py` is implemented:
+Start the FastAPI server from the repository root (or inside `backend/`):
 
-```bash
-uvicorn app.main:app --reload
+```powershell
+# From repository root:
+python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
-### 3. Set Up the Frontend
+Verify the API at `http://127.0.0.1:8000/api/health` (interactive Swagger docs at `http://127.0.0.1:8000/docs`).
 
-The frontend is built using standard HTML, CSS, and JavaScript.
+### 3. Set Up & Run the Frontend (`frontend/`)
 
-Navigate to the frontend directory:
+In a separate terminal:
 
-```bash
-cd ../frontend
+```powershell
+cd frontend
+npm install
 ```
 
-Open `index.html` in your browser or use the Live Server extension in Visual Studio Code to run the frontend locally.
+Copy `frontend/.env.example` to `frontend/.env.local` and verify the backend URL (no trailing slash):
 
-## Development Roadmap
+```env
+NEXT_PUBLIC_API_URL=http://localhost:8000
+```
 
-1. Build the dashboard and FastAPI foundation.
-2. Add a Playwright worker for real browser tests.
-3. Generate test scenarios with Gemini.
-4. Coordinate planning, execution, and triage with LangGraph.
-5. Collect evidence and produce structured bug reports.
-6. Add self-healing locator suggestions.
-7. Add repository-aware diagnosis and optional GitHub integration.
+Run in development mode (Turbopack):
 
-## Security Notes
+```powershell
+npm run dev
+```
 
-- Only test websites you own or are explicitly authorized to test.
-- Use staging environments and synthetic test accounts.
-- Keep API keys and credentials in environment variables; never commit `.env` files.
-- Run browser sessions and repository code in isolated environments.
-- Require human approval before creating pull requests or applying application-code changes.
+Or build and run for production:
 
-## Contributing
+```powershell
+npm run build
+npm run start
+```
 
-This project is currently being developed for a hackathon.
+Open `http://localhost:3000` in your browser.
 
-Contributions, ideas, and bug reports are welcome.
+## Deployment
+
+- **Backend (Docker / Render)**: The root `Dockerfile` installs `backend/requirements.txt` and Playwright Chromium (`--with-deps chromium`), copies `backend/`, and launches Uvicorn on `${PORT:-7860}`. Configure `DATABASE_URL`, `SECRET_KEY`, your LLM API key, and optional `GITHUB_TOKEN` in your host's environment variables.
+- **Frontend (Vercel)**: In Vercel Project Settings, set the **Root Directory** to `frontend` (with **Framework Preset** set to `Next.js`) and add `NEXT_PUBLIC_API_URL` pointing to your deployed backend URL (e.g., `https://agenticswarm.onrender.com`).
+
+## Security & Responsible Use
+
+- Only run autonomous tests against websites and repositories you own or are explicitly authorized to test.
+- Use staging environments and synthetic test credentials rather than production customer data.
+- Never commit `.env` files, API tokens, or database credentials to Git.
+- GitHub Pull Request creation is gated on explicit human approval (`human_approved=True`) and a configured `GITHUB_TOKEN`.

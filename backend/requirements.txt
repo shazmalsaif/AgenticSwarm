@@ -18,7 +18,6 @@ langgraph
 langchain
 langchain-core
 langchain-google-genai
-langchain-openai
 
 # Browser automation
 playwright

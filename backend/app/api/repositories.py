@@ -1,23 +1,24 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from threading import Lock
+from datetime import datetime
 from typing import Any, Literal, Optional
-from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from ..agent.healing_agent import HealingAgent
+from ..rag.code_retriever import RetrievedCodeChunk
+from ..rag.diagnosis import CodeAwareDiagnosis
+from ..rag.repository_indexer import SourceFileInput
+from ..services.repository_service import get_repository_service
 
 router = APIRouter(prefix="/api/repositories", tags=["Repositories"])
 
 
 class RepositoryConnectRequest(BaseModel):
-    """Payload to connect a Git repository for test file indexing and PR previews."""
+    """Payload to connect a Git repository for Hybrid Code-Aware RAG indexing and PR previews."""
 
     project_id: Optional[str] = Field("proj-staging-demo", description="Associated AgentSwarm project ID")
-    repo_url: str = Field(..., min_length=4, description="GitHub/Git repository URL (e.g., https://github.com/org/repo)")
+    repo_url: str = Field(..., min_length=2, description="GitHub repository URL (e.g., https://github.com/org/repo)")
     branch: str = Field("main", min_length=1, max_length=120)
     framework: Literal["playwright", "cypress", "selenium"] = "playwright"
     test_directory: str = Field("e2e", min_length=1, max_length=200)
@@ -34,13 +35,16 @@ class RepositoryUpdateRequest(BaseModel):
 
 
 class RepositoryIndexSummary(BaseModel):
-    """Summary of indexed test specifications and selectors within a repository."""
+    """Summary of indexed RAG chunks, files, and UI selectors within a repository."""
 
     indexed: bool = False
     last_indexed_at: Optional[datetime] = None
     test_files_count: int = 0
+    total_chunks: int = 0
     indexed_files: list[str] = Field(default_factory=list)
+    detected_selectors: list[str] = Field(default_factory=list)
     detected_selectors_count: int = 0
+    storage_backend: str = "memory"
     index_notes: str = "Not indexed yet"
 
 
@@ -60,23 +64,54 @@ class RepositoryResponse(BaseModel):
 
 
 class RepositoryIndexRequest(BaseModel):
-    """Optional hints when triggering repository test file indexing."""
+    """Optional inline files or hints when triggering repository RAG indexing."""
 
+    inline_files: Optional[list[SourceFileInput]] = Field(
+        None,
+        description="Optional inline source/spec files to index directly without network clone",
+    )
     test_files: Optional[list[str]] = Field(None, description="Optional list of discovered spec paths to index")
-    selectors_hint: Optional[list[str]] = Field(None, description="Optional brittle selectors detected during indexing")
+    selectors_hint: Optional[list[str]] = Field(None, description="Optional selectors detected during indexing")
+    max_files: int = Field(45, ge=1, le=120)
+
+
+class CodeRetrieveRequest(BaseModel):
+    """Hybrid vector + lexical code retrieval query payload."""
+
+    query: str = Field("", description="Natural-language, symbol, or selector query")
+    failed_selector: Optional[str] = Field(None, description="Optional broken selector to match with exact boost")
+    target_url: Optional[str] = Field(None, description="Optional page URL / route hint")
+    action_description: Optional[str] = None
+    error_message: Optional[str] = None
+    chunk_types: Optional[list[Literal["test_spec", "ui_component", "api_route", "source"]]] = None
+    top_k: int = Field(6, ge=1, le=25)
+
+
+class RepositoryDiagnoseRequest(BaseModel):
+    """Failure telemetry payload for repository-aware RAG diagnosis."""
+
+    failure_id: Optional[str] = "FAIL-RAG-001"
+    failed_selector: Optional[str] = None
+    target_url: Optional[str] = None
+    action_description: Optional[str] = None
+    error_message: str = "Locator failed to resolve"
+    http_status: Optional[int] = None
+    top_k: int = Field(6, ge=1, le=20)
 
 
 class PullRequestPreviewRequest(BaseModel):
-    """Request to build a unified git diff and PR preview for a healed locator."""
+    """Request to build a line-accurate unified git diff and PR preview for a healed locator."""
 
     file_path: Optional[str] = Field(None, description="Relative path to test file in repository")
     failed_selector: str = Field(..., min_length=1, description="Original brittle selector that failed")
     healed_selector: Optional[str] = Field(
         None,
-        description="Optional explicit replacement selector; synthesized via HealingAgent if omitted",
+        description="Optional explicit replacement selector; synthesized via HealingAgent + RAG if omitted",
     )
     action_description: Optional[str] = Field(None, description="Human-readable intent of the healed UI control")
     dom_excerpt: Optional[str] = Field(None, description="Optional DOM HTML excerpt around target element")
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
 
 
 class PullRequestPreviewResponse(BaseModel):
@@ -89,6 +124,9 @@ class PullRequestPreviewResponse(BaseModel):
     pr_title: str
     pr_body: str
     file_path: str
+    line_number: Optional[int] = None
+    suspected_source_file: Optional[str] = None
+    code_root_cause: Optional[str] = None
     framework: Literal["playwright", "cypress", "selenium"]
     failed_selector: str
     healed_selector: str
@@ -96,35 +134,24 @@ class PullRequestPreviewResponse(BaseModel):
     requires_human_approval: bool = True
 
 
-_STORE_LOCK = Lock()
-_REPOSITORIES: dict[str, RepositoryResponse] = {}
+class CreatePullRequestRequest(PullRequestPreviewRequest):
+    """Human-approved request to open a live GitHub Pull Request."""
+
+    human_approved: bool = Field(False, description="Must be True to authorize opening a GitHub Pull Request")
 
 
 def _get_or_404(repo_id: str) -> RepositoryResponse:
-    with _STORE_LOCK:
-        repo = _REPOSITORIES.get(repo_id)
-    if not repo:
+    record = get_repository_service().get_repository(repo_id)
+    if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
-    return repo
-
-
-def _default_spec_files(test_dir: str, framework: Literal["playwright", "cypress", "selenium"]) -> list[str]:
-    clean_dir = test_dir.strip("/ ")
-    if framework == "cypress":
-        return [f"{clean_dir}/checkout-journey.cy.ts", f"{clean_dir}/auth-flow.cy.ts"]
-    if framework == "selenium":
-        return [f"{clean_dir}/test_checkout_journey.py", f"{clean_dir}/test_auth_flow.py"]
-    return [f"{clean_dir}/checkout-journey.spec.ts", f"{clean_dir}/auth-flow.spec.ts"]
+    return RepositoryResponse.model_validate(record)
 
 
 @router.get("", response_model=list[RepositoryResponse], summary="List Connected Repositories")
 def list_repositories(project_id: Optional[str] = Query(None)) -> list[RepositoryResponse]:
     """List all connected repositories, optionally filtered by project_id."""
-    with _STORE_LOCK:
-        items = list(_REPOSITORIES.values())
-    if project_id:
-        items = [r for r in items if r.project_id == project_id]
-    return sorted(items, key=lambda r: r.created_at, reverse=True)
+    rows = get_repository_service().list_repositories(project_id=project_id)
+    return [RepositoryResponse.model_validate(r) for r in rows]
 
 
 @router.post(
@@ -135,75 +162,93 @@ def list_repositories(project_id: Optional[str] = Query(None)) -> list[Repositor
 )
 def connect_repository(payload: RepositoryConnectRequest) -> RepositoryResponse:
     """Connect a Git repository to an AgentSwarm project."""
-    now = datetime.now(timezone.utc)
-    repo = RepositoryResponse(
-        id=f"repo-{uuid4().hex[:8]}",
+    created = get_repository_service().connect_repository(
+        repo_url=payload.repo_url,
         project_id=payload.project_id,
-        repo_url=payload.repo_url.strip(),
-        branch=payload.branch.strip(),
+        branch=payload.branch,
         framework=payload.framework,
-        test_directory=payload.test_directory.strip(),
+        test_directory=payload.test_directory,
         auto_pr_enabled=payload.auto_pr_enabled,
-        index_summary=RepositoryIndexSummary(),
-        created_at=now,
-        updated_at=now,
     )
-    with _STORE_LOCK:
-        _REPOSITORIES[repo.id] = repo
-    return repo
+    return RepositoryResponse.model_validate(created)
 
 
 @router.get("/{repo_id}", response_model=RepositoryResponse, summary="Get Repository")
 def get_repository(repo_id: str) -> RepositoryResponse:
-    """Retrieve repository metadata and current indexing summary."""
+    """Retrieve repository metadata and current RAG indexing summary."""
     return _get_or_404(repo_id)
 
 
 @router.patch("/{repo_id}", response_model=RepositoryResponse, summary="Update Repository")
 def update_repository(repo_id: str, payload: RepositoryUpdateRequest) -> RepositoryResponse:
     """Update repository branch, framework, test directory, or PR preferences."""
-    existing = _get_or_404(repo_id)
     updates = payload.model_dump(exclude_unset=True)
-    updates["updated_at"] = datetime.now(timezone.utc)
-    updated = existing.model_copy(update=updates)
-    with _STORE_LOCK:
-        _REPOSITORIES[repo_id] = updated
-    return updated
+    updated = get_repository_service().update_repository(repo_id, updates)
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
+    return RepositoryResponse.model_validate(updated)
 
 
 @router.delete("/{repo_id}", summary="Disconnect Repository")
 def disconnect_repository(repo_id: str) -> dict[str, Any]:
-    """Disconnect and remove a repository record."""
-    _get_or_404(repo_id)
-    with _STORE_LOCK:
-        _REPOSITORIES.pop(repo_id, None)
+    """Disconnect and remove a repository record and its indexed RAG chunks."""
+    if not get_repository_service().disconnect_repository(repo_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
     return {"deleted": True, "repository_id": repo_id}
 
 
-@router.post("/{repo_id}/index", response_model=RepositoryResponse, summary="Index Repository Specs")
+@router.post("/{repo_id}/index", response_model=RepositoryResponse, summary="Index Repository for Code RAG")
 def index_repository(
     repo_id: str,
     payload: Optional[RepositoryIndexRequest] = Body(default=None),
 ) -> RepositoryResponse:
-    """Index repository test files and selectors for healing and diagnosis context."""
-    existing = _get_or_404(repo_id)
+    """Fetch and index repository test & UI/API files into hybrid RAG chunks."""
+    _get_or_404(repo_id)
     req = payload or RepositoryIndexRequest()
-    files = req.test_files or _default_spec_files(existing.test_directory, existing.framework)
-    selectors_count = len(req.selectors_hint) if req.selectors_hint else max(len(files) * 6, 4)
-
-    now = datetime.now(timezone.utc)
-    summary = RepositoryIndexSummary(
-        indexed=True,
-        last_indexed_at=now,
-        test_files_count=len(files),
-        indexed_files=files,
-        detected_selectors_count=selectors_count,
-        index_notes=f"Indexed {len(files)} {existing.framework} spec files in '{existing.test_directory}' on branch '{existing.branch}'.",
+    inline = [f.model_dump() for f in req.inline_files] if req.inline_files else None
+    updated_repo, _ = get_repository_service().index_repository(
+        repo_id=repo_id,
+        inline_files=inline,
+        test_files=req.test_files,
+        selectors_hint=req.selectors_hint,
+        max_files=req.max_files,
     )
-    updated = existing.model_copy(update={"index_summary": summary, "updated_at": now})
-    with _STORE_LOCK:
-        _REPOSITORIES[repo_id] = updated
-    return updated
+    return RepositoryResponse.model_validate(updated_repo)
+
+
+@router.post(
+    "/{repo_id}/retrieve",
+    response_model=list[RetrievedCodeChunk],
+    summary="Retrieve Relevant Code Chunks (Hybrid RAG)",
+)
+def retrieve_repository_code(repo_id: str, payload: CodeRetrieveRequest) -> list[RetrievedCodeChunk]:
+    """Retrieve ranked test-spec and application source chunks matching a selector, URL, or query."""
+    _get_or_404(repo_id)
+    return get_repository_service().retrieve_code(
+        repo_id=repo_id,
+        query=payload.query,
+        failed_selector=payload.failed_selector,
+        target_url=payload.target_url,
+        action_description=payload.action_description,
+        error_message=payload.error_message,
+        chunk_types=list(payload.chunk_types) if payload.chunk_types else None,
+        top_k=payload.top_k,
+    )
+
+
+@router.post(
+    "/{repo_id}/diagnose",
+    response_model=CodeAwareDiagnosis,
+    summary="Run Repository-Aware Failure Diagnosis",
+)
+def diagnose_with_repository(repo_id: str, payload: RepositoryDiagnoseRequest) -> CodeAwareDiagnosis:
+    """Fuse failure evidence with retrieved repository chunks to pinpoint source & test spec lines."""
+    _get_or_404(repo_id)
+    return get_repository_service().diagnose_failure(
+        repo_id=repo_id,
+        evidence=payload.model_dump(),
+        top_k=payload.top_k,
+    )
 
 
 @router.post(
@@ -212,65 +257,36 @@ def index_repository(
     summary="Generate Self-Healing Pull Request Preview",
 )
 def generate_pr_preview(repo_id: str, payload: PullRequestPreviewRequest) -> PullRequestPreviewResponse:
-    """Generate a non-destructive unified git diff and PR draft requiring human approval."""
-    repo = _get_or_404(repo_id)
-    file_path = payload.file_path or _default_spec_files(repo.test_directory, repo.framework)[0]
-
-    healed_selector = (payload.healed_selector or "").strip()
-    explanation = "Replaced brittle selector with resilient semantic ARIA locator."
-    if not healed_selector:
-        suggestion = HealingAgent().heal_locator(
-            {
-                "failed_selector": payload.failed_selector,
-                "action_description": payload.action_description,
-                "dom_excerpt": payload.dom_excerpt,
-                "target_url": repo.repo_url,
-            }
-        )
-        framework_patch = getattr(suggestion, repo.framework)
-        healed_selector = framework_patch.healed_selector
-        explanation = framework_patch.explanation
-
-    if repo.framework == "cypress":
-        old_line = f"-  cy.get('{payload.failed_selector}').click();"
-        new_line = f"+  {healed_selector}.click();"
-    elif repo.framework == "selenium":
-        old_line = f'-    target = driver.find_element(By.CSS_SELECTOR, "{payload.failed_selector}")'
-        new_line = f'+    target = driver.find_element({healed_selector})'
-    else:
-        old_line = f"-  const target = page.locator('{payload.failed_selector}');"
-        new_line = f"+  const target = {healed_selector};"
-
-    unified_diff = "\n".join(
-        [
-            f"diff --git a/{file_path} b/{file_path}",
-            f"--- a/{file_path}",
-            f"+++ b/{file_path}",
-            "@@ -12,4 +12,4 @@",
-            old_line,
-            new_line,
-        ]
-    )
-
-    proposed_branch = f"agentswarm/heal-{uuid4().hex[:6]}"
-    return PullRequestPreviewResponse(
-        repository_id=repo.id,
-        repo_url=repo.repo_url,
-        base_branch=repo.branch,
-        proposed_branch=proposed_branch,
-        pr_title=f"fix(e2e): heal broken locator '{payload.failed_selector}'",
-        pr_body=(
-            f"### Automated Selector Healing Preview\n\n"
-            f"- **Framework:** `{repo.framework}`\n"
-            f"- **Failed Selector:** `{payload.failed_selector}`\n"
-            f"- **Replacement:** `{healed_selector}`\n"
-            f"- **Rationale:** {explanation}\n\n"
-            f"> Pending human approval before creating branch `{proposed_branch}`."
-        ),
-        file_path=file_path,
-        framework=repo.framework,
+    """Generate a line-accurate unified git diff and PR draft gated on human approval."""
+    _get_or_404(repo_id)
+    preview = get_repository_service().build_pr_preview(
+        repo_id=repo_id,
         failed_selector=payload.failed_selector,
-        healed_selector=healed_selector,
-        unified_diff=unified_diff,
-        requires_human_approval=True,
+        healed_selector=payload.healed_selector,
+        file_path=payload.file_path,
+        action_description=payload.action_description,
+        dom_excerpt=payload.dom_excerpt,
+        provider=payload.provider,
+        model_name=payload.model_name,
     )
+    return PullRequestPreviewResponse.model_validate(preview)
+
+
+@router.post(
+    "/{repo_id}/pull-requests",
+    summary="Open Human-Approved GitHub Pull Request",
+)
+def create_pull_request(repo_id: str, payload: CreatePullRequestRequest) -> dict[str, Any]:
+    """Open a real GitHub Pull Request once explicitly approved (`human_approved=True`)."""
+    _get_or_404(repo_id)
+    try:
+        return get_repository_service().create_approved_pull_request(
+            repo_id=repo_id,
+            failed_selector=payload.failed_selector,
+            healed_selector=payload.healed_selector,
+            file_path=payload.file_path,
+            action_description=payload.action_description,
+            human_approved=payload.human_approved,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

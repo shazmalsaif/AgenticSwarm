@@ -31,6 +31,13 @@ class FailureEvidence(BaseModel):
     screenshot_b64: Optional[str] = None
     blocking_overlay: Optional[str] = None
     action_description: Optional[str] = None
+    repo_id: Optional[str] = None
+    code_context: Optional[str] = None
+    code_root_cause: Optional[str] = None
+    target_test_file: Optional[str] = None
+    suspected_source_file: Optional[str] = None
+    inferred_aria_role: Optional[str] = None
+    inferred_accessible_name: Optional[str] = None
 
 
 class TriageDiagnosis(BaseModel):
@@ -53,6 +60,9 @@ class TriageDiagnosis(BaseModel):
     needs_healing: bool
     recommended_next_agent: Literal["healing_agent", "human_review", "retry_verification"]
     evidence_highlights: list[str] = Field(default_factory=list)
+    target_test_file: Optional[str] = None
+    suspected_source_file: Optional[str] = None
+    code_root_cause: Optional[str] = None
 
 
 class TriageReport(BaseModel):
@@ -67,6 +77,7 @@ class TriageReport(BaseModel):
 
 class TriageGraphState(TypedDict, total=False):
     target_url: str
+    repo_id: Optional[str]
     raw_failures: list[Any]
     dom_snapshot: Optional[str]
     coerced_failures: list[FailureEvidence]
@@ -126,6 +137,7 @@ class TriageAgent:
                     "Error Message: {error_message}\n"
                     "Console Errors: {console_errors}\n"
                     "Network Failures: {network_failures}\n"
+                    "Repository RAG Context:\n{code_context}\n"
                     "DOM Excerpt:\n{dom_excerpt}\n",
                 ),
             ]
@@ -215,6 +227,7 @@ class TriageAgent:
             "error_message": item.error_message,
             "console_errors": str(item.console_errors),
             "network_failures": str(item.network_failures),
+            "code_context": (item.code_context or "None")[:2200],
             "dom_excerpt": (item.dom_excerpt or "N/A")[:2000],
         }
         result, _ = invoke_with_model_fallback(
@@ -236,10 +249,48 @@ class TriageAgent:
         guardrail = self._check_environment_root_cause(item)
         if guardrail is not None:
             return guardrail
-        return result
+        return self._attach_rag_metadata(result, item)
 
-    def triage_failure(self, evidence: FailureEvidence | dict[str, Any]) -> TriageDiagnosis:
-        item = self._coerce_evidence(evidence)
+    @staticmethod
+    def _enrich_with_rag(item: FailureEvidence, repo_id: Optional[str] = None) -> FailureEvidence:
+        effective_repo = item.repo_id or repo_id
+        if not effective_repo or item.code_context:
+            return item
+        try:
+            from ..services.repository_service import get_repository_service
+
+            repo_svc = get_repository_service()
+            code_diag = repo_svc.diagnose_failure(repo_id=effective_repo, evidence=item, top_k=5)
+            if code_diag.retrieved_chunks:
+                item.repo_id = effective_repo
+                item.code_context = repo_svc.format_diagnosis_for_prompt(code_diag)
+                item.code_root_cause = code_diag.code_root_cause
+                item.target_test_file = code_diag.target_test_file
+                item.suspected_source_file = code_diag.suspected_source_file
+                item.inferred_aria_role = code_diag.inferred_aria_role
+                item.inferred_accessible_name = code_diag.inferred_accessible_name
+        except Exception as exc:
+            logger.debug("[TriageAgent] Optional RAG enrichment skipped: %s", exc)
+        return item
+
+    @staticmethod
+    def _attach_rag_metadata(diag: TriageDiagnosis, item: FailureEvidence) -> TriageDiagnosis:
+        highlights = list(diag.evidence_highlights)
+        if item.suspected_source_file and f"source={item.suspected_source_file}" not in highlights:
+            highlights.append(f"source={item.suspected_source_file}")
+        if item.target_test_file and f"spec={item.target_test_file}" not in highlights:
+            highlights.append(f"spec={item.target_test_file}")
+        return diag.model_copy(
+            update={
+                "target_test_file": diag.target_test_file or item.target_test_file,
+                "suspected_source_file": diag.suspected_source_file or item.suspected_source_file,
+                "code_root_cause": diag.code_root_cause or item.code_root_cause,
+                "evidence_highlights": highlights,
+            }
+        )
+
+    def triage_failure(self, evidence: FailureEvidence | dict[str, Any], repo_id: Optional[str] = None) -> TriageDiagnosis:
+        item = self._enrich_with_rag(self._coerce_evidence(evidence), repo_id=repo_id)
         env_diag = self._check_environment_root_cause(item)
         if env_diag is not None:
             return env_diag
@@ -248,16 +299,18 @@ class TriageAgent:
                 return self._invoke_chain(item)
             except Exception as exc:
                 logger.warning("[TriageAgent] LangChain triage failed, using rule engine: %s", exc)
-        return self._classify_deterministically(item)
+        return self._attach_rag_metadata(self._classify_deterministically(item), item)
 
     def _node_collect_failures(self, state: TriageGraphState) -> dict[str, Any]:
         raw_failures = list(state.get("raw_failures") or [])
         fallback_dom = state.get("dom_snapshot")
+        repo_id = state.get("repo_id")
         coerced: list[FailureEvidence] = []
         for i, item in enumerate(raw_failures, start=1):
             ev = self._coerce_evidence(item, index=i)
             if not ev.dom_excerpt and fallback_dom:
                 ev.dom_excerpt = str(fallback_dom)[:2000]
+            ev = self._enrich_with_rag(ev, repo_id=repo_id)
             coerced.append(ev)
         return {"coerced_failures": coerced}
 
@@ -279,7 +332,7 @@ class TriageAgent:
                     continue
                 except Exception as exc:
                     logger.warning("[TriageAgent] Item %s LangChain error, falling back: %s", item.failure_id, exc)
-            diagnoses.append(self._classify_deterministically(item))
+            diagnoses.append(self._attach_rag_metadata(self._classify_deterministically(item), item))
 
         healing_count = sum(1 for d in diagnoses if d.needs_healing)
         return {
@@ -306,10 +359,16 @@ class TriageAgent:
                         "failure_id": diag.failure_id,
                         "failed_selector": evidence_item.failed_selector,
                         "action_description": evidence_item.action_description,
+                        "element_role": evidence_item.inferred_aria_role,
+                        "accessible_name": evidence_item.inferred_accessible_name,
                         "dom_excerpt": evidence_item.dom_excerpt or state.get("dom_snapshot"),
                         "target_url": evidence_item.current_url or evidence_item.target_url or target_url,
                         "blocking_overlay": evidence_item.blocking_overlay,
                         "error_message": evidence_item.error_message,
+                        "repo_id": evidence_item.repo_id or state.get("repo_id"),
+                        "code_context": evidence_item.code_context,
+                        "target_test_file": evidence_item.target_test_file,
+                        "suspected_source_file": evidence_item.suspected_source_file,
                     }
                 )
 
@@ -443,6 +502,7 @@ class TriageAgent:
             {
                 "raw_failures": raw_failures,
                 "target_url": target_url,
+                "repo_id": state.get("repo_id"),
                 "dom_snapshot": state.get("dom_snapshot") or state.get("dom_summary"),
             }
         )

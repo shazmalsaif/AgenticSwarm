@@ -11,6 +11,8 @@ __pycache__
 backend/.env
 .vercel
 node_modules
+.next
+frontend
 *.log
 *.db
 *.sqlite3

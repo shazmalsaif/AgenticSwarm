@@ -28,6 +28,10 @@ class BrokenLocatorContext(BaseModel):
     blocking_overlay: Optional[str] = None
     target_url: str = ""
     error_message: Optional[str] = None
+    repo_id: Optional[str] = None
+    code_context: Optional[str] = None
+    target_test_file: Optional[str] = None
+    suspected_source_file: Optional[str] = None
 
 
 class FrameworkPatch(BaseModel):
@@ -51,6 +55,8 @@ class HealingSuggestion(BaseModel):
     playwright: FrameworkPatch
     cypress: FrameworkPatch
     selenium: FrameworkPatch
+    target_test_file: Optional[str] = None
+    suspected_source_file: Optional[str] = None
 
 
 class HealingReport(BaseModel):
@@ -64,6 +70,7 @@ class HealingReport(BaseModel):
 
 class HealingGraphState(TypedDict, total=False):
     target_url: str
+    repo_id: Optional[str]
     items: list[Any]
     coerced_items: list[BrokenLocatorContext]
     healing_report: HealingReport
@@ -73,6 +80,7 @@ class SwarmGraphState(TypedDict, total=False):
     """End-to-end multi-agent LangGraph state connecting all 5 AgentSwarm agents."""
 
     target_url: str
+    repo_id: Optional[str]
     dom_summary: Optional[str]
     dom_snapshot: Optional[str]
     app_context: Optional[str]
@@ -109,7 +117,7 @@ class HealingAgent:
         "semantic ARIA-based locators (preferring getByRole / getByLabel / getByText) that survive CSS changes.\n"
         "STRICT SAFETY RULE: NEVER emit 'skip if not visible', 'if (await ...isVisible())', or swallowed '.catch()' blocks. "
         "If an overlay such as #intro-overlay may block interaction, explicitly wait for it to become hidden/detached "
-        "(e.g. await page.locator('#intro-overlay').waitFor({ state: 'hidden', timeout: 10000 })) before interacting, "
+        "(e.g. await page.locator('#intro-overlay').waitFor({{ state: 'hidden', timeout: 10000 }})) before interacting, "
         "so failures surface loudly instead of skipping."
     )
 
@@ -144,6 +152,7 @@ class HealingAgent:
                     "Accessible Name Hint: {accessible_name}\n"
                     "Element Text Hint: {element_text}\n"
                     "Error Message: {error_message}\n"
+                    "Repository RAG Context:\n{code_context}\n"
                     "DOM Excerpt:\n{dom_excerpt}\n",
                 ),
             ]
@@ -239,6 +248,7 @@ class HealingAgent:
             "accessible_name": ctx.accessible_name or "N/A",
             "element_text": ctx.element_text or "N/A",
             "error_message": ctx.error_message or "N/A",
+            "code_context": (ctx.code_context or "None")[:2200],
             "dom_excerpt": (ctx.dom_excerpt or "N/A")[:2500],
         }
         result, _ = invoke_with_model_fallback(
@@ -256,15 +266,40 @@ class HealingAgent:
             result = HealingSuggestion.model_validate(result)
         result.failure_id = ctx.failure_id or result.failure_id
         result.failed_selector = ctx.failed_selector
+        result.target_test_file = result.target_test_file or ctx.target_test_file
+        result.suspected_source_file = result.suspected_source_file or ctx.suspected_source_file
         return self._enforce_no_silent_skip(result, ctx)
+
+    @staticmethod
+    def _enrich_context_with_rag(ctx: BrokenLocatorContext, repo_id: Optional[str] = None) -> BrokenLocatorContext:
+        effective_repo = ctx.repo_id or repo_id
+        if not effective_repo or ctx.code_context:
+            return ctx
+        try:
+            from ..services.repository_service import get_repository_service
+
+            repo_svc = get_repository_service()
+            code_diag = repo_svc.diagnose_failure(repo_id=effective_repo, evidence=ctx, top_k=5)
+            if code_diag.retrieved_chunks:
+                ctx.repo_id = effective_repo
+                ctx.code_context = repo_svc.format_diagnosis_for_prompt(code_diag)
+                ctx.target_test_file = ctx.target_test_file or code_diag.target_test_file
+                ctx.suspected_source_file = ctx.suspected_source_file or code_diag.suspected_source_file
+                ctx.element_role = ctx.element_role or code_diag.inferred_aria_role
+                ctx.accessible_name = ctx.accessible_name or code_diag.inferred_accessible_name
+        except Exception as exc:
+            logger.debug("[HealingAgent] Optional RAG enrichment skipped: %s", exc)
+        return ctx
 
     def _node_parse_dom_context(self, state: HealingGraphState) -> dict[str, Any]:
         target_url = state.get("target_url", "")
+        repo_id = state.get("repo_id")
         coerced: list[BrokenLocatorContext] = []
         for idx, raw in enumerate(state.get("items") or [], start=1):
             ctx = self._coerce_context(raw, index=idx)
             if target_url and not ctx.target_url:
                 ctx.target_url = target_url
+            ctx = self._enrich_context_with_rag(ctx, repo_id=repo_id)
             if ctx.dom_excerpt and (not ctx.element_role or not ctx.accessible_name):
                 role, name, _ = self._infer_target_from_dom(ctx)
                 ctx.element_role = ctx.element_role or role
@@ -403,11 +438,22 @@ class HealingAgent:
                 code_snippet=sel_snippet,
                 explanation="Uses WebDriverWait clickable wait with accessible XPath matcher.",
             ),
+            target_test_file=ctx.target_test_file,
+            suspected_source_file=ctx.suspected_source_file,
         )
         return self._enforce_no_silent_skip(suggestion, ctx)
 
+    def heal_batch(
+        self,
+        items: list[BrokenLocatorContext | dict[str, Any]],
+        target_url: str = "",
+        repo_id: Optional[str] = None,
+    ) -> HealingReport:
+        return self._graph.invoke({"items": items, "target_url": target_url, "repo_id": repo_id})["healing_report"]
+
     def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
         target_url = state.get("target_url", "")
+        repo_id = state.get("repo_id")
         candidates: list[Any] = list(state.get("healing_candidates") or [])
         if not candidates and state.get("triage_report") and state.get("raw_failures"):
             diagnoses = state["triage_report"].get("diagnoses", []) if isinstance(state["triage_report"], dict) else []
@@ -415,7 +461,7 @@ class HealingAgent:
             for raw in state["raw_failures"]:
                 if isinstance(raw, dict) and raw.get("failed_selector") and (not heal_ids or raw.get("failure_id") in heal_ids):
                     candidates.append(raw)
-        report = self.heal_batch(candidates, target_url=target_url)
+        report = self.heal_batch(candidates, target_url=target_url, repo_id=repo_id)
         return {"healing_report": report.model_dump(), "current_agent": "healing"}
 
 

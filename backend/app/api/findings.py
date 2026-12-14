@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from threading import Lock
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
@@ -10,6 +9,8 @@ from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent
 from ..agent.triage_agent import FailureEvidence, TriageAgent
+from ..services.persistence_service import get_persistence_service
+from ..services.repository_service import get_repository_service
 
 router = APIRouter(prefix="/api/findings", tags=["Findings"])
 
@@ -30,6 +31,7 @@ class FindingCreateRequest(BaseModel):
     """Payload to ingest failure telemetry, triage root cause, and optionally synthesize locator patches."""
 
     project_id: Optional[str] = Field("proj-staging-demo", description="Associated project ID")
+    repo_id: Optional[str] = Field(None, description="Optional connected repository ID for RAG diagnosis")
     test_run_id: Optional[str] = Field(None, description="Associated test run ID if part of a run")
     scenario_id: Optional[str] = None
     scenario_title: Optional[str] = None
@@ -61,13 +63,15 @@ class FindingHealRequest(BaseModel):
     element_role: Optional[str] = None
     accessible_name: Optional[str] = None
     element_text: Optional[str] = None
+    repo_id: Optional[str] = None
 
 
 class FindingResponse(BaseModel):
-    """Full bug finding with TriageAgent diagnosis and HealingAgent code patches."""
+    """Full bug finding with TriageAgent diagnosis, RAG code mapping, and HealingAgent code patches."""
 
     id: str
     project_id: Optional[str] = None
+    repo_id: Optional[str] = None
     test_run_id: Optional[str] = None
     scenario_id: Optional[str] = None
     scenario_title: Optional[str] = None
@@ -84,6 +88,9 @@ class FindingResponse(BaseModel):
     needs_healing: bool
     recommended_next_agent: str
     evidence_highlights: list[str] = Field(default_factory=list)
+    target_test_file: Optional[str] = None
+    suspected_source_file: Optional[str] = None
+    code_root_cause: Optional[str] = None
     console_errors: list[str] = Field(default_factory=list)
     network_failures: list[str] = Field(default_factory=list)
     dom_excerpt: Optional[str] = None
@@ -97,36 +104,36 @@ class FindingResponse(BaseModel):
     updated_at: datetime
 
 
-_STORE_LOCK = Lock()
-_FINDINGS: dict[str, FindingResponse] = {}
-
-
 def _get_or_404(finding_id: str) -> FindingResponse:
-    with _STORE_LOCK:
-        finding = _FINDINGS.get(finding_id)
-    if not finding:
+    record = get_persistence_service().get_finding(finding_id)
+    if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Finding '{finding_id}' not found")
-    return finding
+    return FindingResponse.model_validate(record)
 
 
 def record_finding_from_run(
     evidence: FailureEvidence | dict[str, Any],
     *,
     project_id: Optional[str] = None,
+    repo_id: Optional[str] = None,
     test_run_id: Optional[str] = None,
     diagnosis: Optional[dict[str, Any]] = None,
     healing_patch: Optional[dict[str, Any]] = None,
 ) -> FindingResponse:
     """
-    Create and store a structured finding from a failure event.
-
-    Uses supplied `diagnosis`/`healing_patch` when already computed by the LangGraph swarm,
-    otherwise invokes TriageAgent (and HealingAgent when eligible).
+    Create and persist a structured finding from a failure event, enriched with
+    repository RAG diagnosis when an indexed repository is connected.
     """
     ev = evidence if isinstance(evidence, FailureEvidence) else FailureEvidence.model_validate(evidence)
+    repo_svc = get_repository_service()
+    effective_repo_id = repo_id or ev.repo_id
+    if not effective_repo_id:
+        active_repo = repo_svc.get_active_repo_for_project(project_id)
+        if active_repo:
+            effective_repo_id = str(active_repo["id"])
 
     if diagnosis is None:
-        diag_obj = TriageAgent().triage_failure(ev)
+        diag_obj = TriageAgent().triage_failure(ev, repo_id=effective_repo_id)
         diag_dict = diag_obj.model_dump()
     else:
         diag_dict = dict(diagnosis)
@@ -135,22 +142,30 @@ def record_finding_from_run(
     resolved_patch = dict(healing_patch) if healing_patch else None
 
     if resolved_patch is None and needs_healing and ev.failed_selector:
-        suggestion = HealingAgent().heal_locator(
-            BrokenLocatorContext(
-                failure_id=ev.failure_id,
-                failed_selector=ev.failed_selector,
-                action_description=ev.action_description,
-                dom_excerpt=ev.dom_excerpt,
-                target_url=ev.target_url,
-                error_message=ev.error_message,
-            )
-        )
+        suggestion = HealingAgent().heal_batch(
+            [
+                BrokenLocatorContext(
+                    failure_id=ev.failure_id,
+                    failed_selector=ev.failed_selector,
+                    action_description=ev.action_description,
+                    element_role=ev.inferred_aria_role,
+                    accessible_name=ev.inferred_accessible_name,
+                    dom_excerpt=ev.dom_excerpt,
+                    target_url=ev.target_url,
+                    error_message=ev.error_message,
+                    repo_id=effective_repo_id,
+                )
+            ],
+            target_url=ev.target_url,
+            repo_id=effective_repo_id,
+        ).suggestions[0]
         resolved_patch = suggestion.model_dump()
 
     now = datetime.now(timezone.utc)
     finding = FindingResponse(
         id=f"fnd-{uuid4().hex[:8]}",
         project_id=project_id,
+        repo_id=effective_repo_id,
         test_run_id=test_run_id,
         scenario_id=ev.scenario_id,
         scenario_title=ev.scenario_title,
@@ -167,6 +182,9 @@ def record_finding_from_run(
         needs_healing=needs_healing,
         recommended_next_agent=str(diag_dict.get("recommended_next_agent", "human_review")),
         evidence_highlights=list(diag_dict.get("evidence_highlights") or []),
+        target_test_file=diag_dict.get("target_test_file") or ev.target_test_file,
+        suspected_source_file=diag_dict.get("suspected_source_file") or ev.suspected_source_file,
+        code_root_cause=diag_dict.get("code_root_cause") or ev.code_root_cause,
         console_errors=list(ev.console_errors),
         network_failures=list(ev.network_failures),
         dom_excerpt=ev.dom_excerpt,
@@ -179,8 +197,7 @@ def record_finding_from_run(
         created_at=now,
         updated_at=now,
     )
-    with _STORE_LOCK:
-        _FINDINGS[finding.id] = finding
+    get_persistence_service().save_finding(finding)
     return finding
 
 
@@ -194,28 +211,20 @@ def list_findings(
     needs_healing: Optional[bool] = Query(None),
 ) -> list[FindingResponse]:
     """List triaged QA findings with optional multi-field filters."""
-    with _STORE_LOCK:
-        items = list(_FINDINGS.values())
-
-    if test_run_id:
-        items = [f for f in items if f.test_run_id == test_run_id]
-    if project_id:
-        items = [f for f in items if f.project_id == project_id]
-    if severity:
-        items = [f for f in items if f.severity == severity]
-    if category:
-        items = [f for f in items if f.category == category]
-    if finding_status:
-        items = [f for f in items if f.status == finding_status]
-    if needs_healing is not None:
-        items = [f for f in items if f.needs_healing == needs_healing]
-
-    return sorted(items, key=lambda f: f.created_at, reverse=True)
+    rows = get_persistence_service().list_findings(
+        test_run_id=test_run_id,
+        project_id=project_id,
+        severity=severity,
+        category=category,
+        status=finding_status,
+        needs_healing=needs_healing,
+    )
+    return [FindingResponse.model_validate(f) for f in rows]
 
 
 @router.post("", response_model=FindingResponse, status_code=status.HTTP_201_CREATED, summary="Triage & Record Finding")
 def create_finding(payload: FindingCreateRequest) -> FindingResponse:
-    """Ingest failure evidence, classify root cause via TriageAgent, and synthesize healing patches if eligible."""
+    """Ingest failure evidence, classify root cause via TriageAgent (+ RAG), and synthesize healing patches."""
     evidence = FailureEvidence(
         scenario_id=payload.scenario_id,
         scenario_title=payload.scenario_title,
@@ -230,10 +239,12 @@ def create_finding(payload: FindingCreateRequest) -> FindingResponse:
         screenshot_b64=payload.screenshot_b64,
         blocking_overlay=payload.blocking_overlay,
         action_description=payload.action_description,
+        repo_id=payload.repo_id,
     )
     return record_finding_from_run(
         evidence,
         project_id=payload.project_id,
+        repo_id=payload.repo_id,
         test_run_id=payload.test_run_id,
     )
 
@@ -256,8 +267,7 @@ def update_finding_status(finding_id: str, payload: FindingStatusUpdate) -> Find
         updates["resolution_notes"] = payload.resolution_notes
 
     updated = existing.model_copy(update=updates)
-    with _STORE_LOCK:
-        _FINDINGS[finding_id] = updated
+    get_persistence_service().save_finding(updated)
     return updated
 
 
@@ -276,37 +286,45 @@ def heal_finding(
             detail="Finding does not have a failed_selector to heal.",
         )
 
-    suggestion = HealingAgent().heal_locator(
-        BrokenLocatorContext(
-            failure_id=existing.id,
-            failed_selector=selector,
-            action_description=existing.action_description,
-            element_role=opts.element_role,
-            accessible_name=opts.accessible_name,
-            element_text=opts.element_text,
-            dom_excerpt=opts.dom_excerpt or existing.dom_excerpt,
-            target_url=existing.target_url,
-            error_message=existing.error_message,
-        )
-    )
+    effective_repo = opts.repo_id or existing.repo_id
+    suggestion = HealingAgent().heal_batch(
+        [
+            BrokenLocatorContext(
+                failure_id=existing.id,
+                failed_selector=selector,
+                action_description=existing.action_description,
+                element_role=opts.element_role,
+                accessible_name=opts.accessible_name,
+                element_text=opts.element_text,
+                dom_excerpt=opts.dom_excerpt or existing.dom_excerpt,
+                target_url=existing.target_url,
+                error_message=existing.error_message,
+                repo_id=effective_repo,
+            )
+        ],
+        target_url=existing.target_url,
+        repo_id=effective_repo,
+    ).suggestions[0]
+
     updated = existing.model_copy(
         update={
             "failed_selector": selector,
+            "repo_id": effective_repo,
             "dom_excerpt": opts.dom_excerpt or existing.dom_excerpt,
+            "target_test_file": suggestion.target_test_file or existing.target_test_file,
+            "suspected_source_file": suggestion.suspected_source_file or existing.suspected_source_file,
             "healing_patch": suggestion.model_dump(),
             "status": "healed",
             "updated_at": datetime.now(timezone.utc),
         }
     )
-    with _STORE_LOCK:
-        _FINDINGS[finding_id] = updated
+    get_persistence_service().save_finding(updated)
     return updated
 
 
 @router.delete("/{finding_id}", summary="Delete Finding")
 def delete_finding(finding_id: str) -> dict[str, Any]:
     """Remove a finding record."""
-    _get_or_404(finding_id)
-    with _STORE_LOCK:
-        _FINDINGS.pop(finding_id, None)
+    if not get_persistence_service().delete_finding(finding_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Finding '{finding_id}' not found")
     return {"deleted": True, "finding_id": finding_id}
