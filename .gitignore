@@ -17,6 +17,8 @@ dist/
 build/
 .next/
 out/
+*.tsbuildinfo
+next-env.d.ts
 
 # Python
 *.py[cod]
@@ -68,4 +70,17 @@ test-results/
 .cache/
 .turbo/
 .vercel/
-EOF
+
+# Backups & Stray Local Folders
+Agentich swarm backup/
+/services/
+
+# Local AI Agent & Tooling Files
+.agents/
+.agent/
+skills-lock.json
+.antigravityignore
+
+# Legacy Frontend & UI Prototypes
+/frontend/
+/ui-redesign/
