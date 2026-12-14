@@ -1,0 +1,381 @@
+'use client';
+
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { ApiError } from '@/lib/api';
+import { useApp } from './AppProvider';
+
+interface CmdItem {
+  id: string;
+  label: string;
+  hint: string;
+  action: () => void;
+}
+
+export function GlobalOverlays() {
+  const router = useRouter();
+  const {
+    theme,
+    motion,
+    toasts,
+    cmdkOpen,
+    authOpen,
+    openCmdk,
+    closeCmdk,
+    closeAuth,
+    toggleTheme,
+    toggleMotion,
+    loginWithApi,
+    signupWithApi,
+    showToast,
+  } = useApp();
+
+  const cmdDialogRef = useRef<HTMLDialogElement | null>(null);
+  const cmdInputRef = useRef<HTMLInputElement | null>(null);
+  const authDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const [cmdQuery, setCmdQuery] = useState('');
+  const [cmdSelected, setCmdSelected] = useState(0);
+
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [email, setEmail] = useState('demo@agentswarm.dev');
+  const [password, setPassword] = useState('password123');
+  const [fullName, setFullName] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  const commands = useMemo<CmdItem[]>(
+    () => [
+      { id: 'overview', label: 'Go to Overview', hint: '/app', action: () => router.push('/app') },
+      { id: 'run', label: 'Launch New Swarm Run', hint: '/app/run', action: () => router.push('/app/run') },
+      { id: 'trace', label: 'Open Live Trace Studio', hint: '/app/trace', action: () => router.push('/app/trace') },
+      { id: 'findings', label: 'Inspect Findings & Triage', hint: '/app/findings', action: () => router.push('/app/findings') },
+      { id: 'repos', label: 'Query Hybrid Code RAG', hint: '/app/repos', action: () => router.push('/app/repos') },
+      { id: 'agents', label: 'Agents & Locator Healing', hint: '/app/agents', action: () => router.push('/app/agents') },
+      { id: 'settings', label: 'Backend & Guardrails Settings', hint: '/app/settings', action: () => router.push('/app/settings') },
+      { id: 'home', label: 'Back to Marketing Website', hint: '/', action: () => router.push('/') },
+      {
+        id: 'theme',
+        label: `Switch to ${theme === 'light' ? 'Dark' : 'Light'} Theme`,
+        hint: 'Theme',
+        action: toggleTheme,
+      },
+      {
+        id: 'motion',
+        label: motion === 'running' ? 'Pause Ambient Motion' : 'Resume Ambient Motion',
+        hint: 'Motion',
+        action: toggleMotion,
+      },
+    ],
+    [motion, router, theme, toggleMotion, toggleTheme],
+  );
+
+  const filteredCommands = useMemo(() => {
+    const q = cmdQuery.trim().toLowerCase();
+    if (!q) return commands;
+    return commands.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) || item.hint.toLowerCase().includes(q),
+    );
+  }, [cmdQuery, commands]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (cmdkOpen) {
+          closeCmdk();
+        } else {
+          openCmdk();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [cmdkOpen, closeCmdk, openCmdk]);
+
+  useEffect(() => {
+    const dlg = cmdDialogRef.current;
+    if (!dlg) return;
+    if (cmdkOpen) {
+      setCmdQuery('');
+      setCmdSelected(0);
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+      requestAnimationFrame(() => cmdInputRef.current?.focus());
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [cmdkOpen]);
+
+  useEffect(() => {
+    const dlg = authDialogRef.current;
+    if (!dlg) return;
+    if (authOpen) {
+      setAuthError('');
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [authOpen]);
+
+  useEffect(() => {
+    if (cmdSelected >= filteredCommands.length) {
+      setCmdSelected(Math.max(0, filteredCommands.length - 1));
+    }
+  }, [cmdSelected, filteredCommands.length]);
+
+  const executeCommand = (item: CmdItem) => {
+    closeCmdk();
+    item.action();
+  };
+
+  const handleCmdKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!filteredCommands.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setCmdSelected((prev) => (prev + 1) % filteredCommands.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setCmdSelected((prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = filteredCommands[cmdSelected];
+      if (target) executeCommand(target);
+    }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAuthError('Enter a valid email address.');
+      return;
+    }
+    if (password.length < 4) {
+      setAuthError('Password must be at least 4 characters.');
+      return;
+    }
+
+    setAuthError('');
+    setAuthSubmitting(true);
+    try {
+      const signedInUser =
+        authMode === 'login'
+          ? await loginWithApi({ email: cleanEmail, password })
+          : await signupWithApi({
+              email: cleanEmail,
+              password,
+              full_name: fullName.trim() || null,
+            });
+      closeAuth();
+      showToast(`Signed in as ${signedInUser.email}`);
+      router.push('/app');
+    } catch (err) {
+      const message =
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Authentication request failed';
+      setAuthError(message);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  return (
+    <>
+      <dialog
+        ref={cmdDialogRef}
+        id="cmdk-dialog"
+        aria-labelledby="cmdk-title"
+        onClose={closeCmdk}
+        onClick={(e) => {
+          if (e.target === cmdDialogRef.current) closeCmdk();
+        }}
+      >
+        <div className="dialog-head">
+          <strong id="cmdk-title" style={{ fontSize: '14px' }}>
+            Command Palette
+          </strong>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={closeCmdk}
+            aria-label="Close command palette"
+          >
+            Esc
+          </button>
+        </div>
+        <div className="dialog-body">
+          <label htmlFor="cmdk-input" className="sr-only">
+            Filter commands
+          </label>
+          <input
+            ref={cmdInputRef}
+            id="cmdk-input"
+            type="text"
+            className="input"
+            autoComplete="off"
+            value={cmdQuery}
+            onChange={(e) => {
+              setCmdQuery(e.target.value);
+              setCmdSelected(0);
+            }}
+            onKeyDown={handleCmdKeyDown}
+            placeholder="Jump to view, toggle theme, or launch run…"
+          />
+          <div className="cmd-list" role="listbox" aria-label="Available commands">
+            {filteredCommands.length === 0 ? (
+              <div style={{ padding: '12px', fontSize: '13px', color: 'var(--ink-2)' }}>
+                No matching commands.
+              </div>
+            ) : (
+              filteredCommands.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === cmdSelected}
+                  className={`cmd-item${idx === cmdSelected ? ' selected' : ''}`}
+                  onClick={() => executeCommand(item)}
+                >
+                  <span>{item.label}</span>
+                  <span className="kbd-chip" translate="no">
+                    {item.hint}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </dialog>
+
+      <dialog
+        ref={authDialogRef}
+        id="auth-dialog"
+        aria-labelledby="auth-title"
+        onClose={closeAuth}
+        onClick={(e) => {
+          if (e.target === authDialogRef.current) closeAuth();
+        }}
+      >
+        <div className="dialog-head">
+          <strong id="auth-title" style={{ fontSize: '15px' }}>
+            {authMode === 'login' ? 'Sign in to AgentSwarm' : 'Create AgentSwarm Account'}
+          </strong>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={closeAuth}
+            aria-label="Close authentication modal"
+          >
+            ✕
+          </button>
+        </div>
+        <form
+          className="dialog-body"
+          onSubmit={handleAuthSubmit}
+          style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+          noValidate
+        >
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button
+              type="button"
+              className={`choice-pill${authMode === 'login' ? ' active' : ''}`}
+              onClick={() => {
+                setAuthMode('login');
+                setAuthError('');
+              }}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              className={`choice-pill${authMode === 'signup' ? ' active' : ''}`}
+              onClick={() => {
+                setAuthMode('signup');
+                setAuthError('');
+              }}
+            >
+              Sign Up
+            </button>
+          </div>
+
+          <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+            Demo account seeded in <code translate="no">app/main.py</code>:{' '}
+            <code translate="no">demo@agentswarm.dev</code>.
+          </p>
+
+          {authMode === 'signup' ? (
+            <div className="field-group">
+              <label htmlFor="auth-fullname">Full Name (optional)</label>
+              <input
+                id="auth-fullname"
+                name="full_name"
+                type="text"
+                autoComplete="name"
+                className="input"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Lead QA Engineer"
+              />
+            </div>
+          ) : null}
+
+          <div className="field-group">
+            <label htmlFor="auth-email">Email</label>
+            <input
+              id="auth-email"
+              name="email"
+              type="email"
+              autoComplete="email"
+              spellCheck={false}
+              className="input"
+              aria-invalid={authError ? 'true' : undefined}
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="auth-password">Password</label>
+            <input
+              id="auth-password"
+              name="password"
+              type="password"
+              autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+              className="input"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+
+          <div className="field-err" aria-live="polite">
+            {authError}
+          </div>
+
+          <button type="submit" className="btn btn-primary btn-pill" disabled={authSubmitting}>
+            {authSubmitting
+              ? 'Authenticating…'
+              : authMode === 'login'
+                ? 'Sign in & Open Workspace'
+                : 'Create Account & Open Workspace'}
+          </button>
+        </form>
+      </dialog>
+
+      <div className="toast-region" id="toast-region" aria-live="polite">
+        {toasts.map((toast) => (
+          <div key={toast.id} className="toast">
+            {toast.message}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
