@@ -27,6 +27,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || '/app';
   const router = useRouter();
   const [pendingHref, setPendingHref] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const {
     dataMode,
     user,
@@ -39,7 +40,19 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     setPendingHref(null);
+    setSidebarOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOpen]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -66,7 +79,19 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="app-shell">
-      <aside className="app-sidebar" aria-label="Console navigation">
+      {sidebarOpen ? (
+        <div
+          className="app-sidebar-backdrop open"
+          aria-hidden="true"
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
+
+      <aside
+        id="app-sidebar-drawer"
+        className={sidebarOpen ? 'app-sidebar open' : 'app-sidebar'}
+        aria-label="Console navigation"
+      >
         <div>
           <div
             style={{
@@ -76,7 +101,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               padding: '4px 6px',
             }}
           >
-            <Link href="/" className="brand" translate="no">
+            <Link href="/" className="brand" translate="no" onClick={() => setSidebarOpen(false)}>
               <span className="brand-mark" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
                   <path
@@ -89,6 +114,16 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               </span>
               <span>AgentSwarm</span>
             </Link>
+            <button
+              type="button"
+              className="btn btn-icon app-sidebar-close"
+              aria-label="Close navigation drawer"
+              onClick={() => setSidebarOpen(false)}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <path d="M18 6L6 18M6 6l12 12" />
+              </svg>
+            </button>
           </div>
 
           <nav className="sidebar-nav" aria-label="Workspace views">
@@ -107,6 +142,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                   onFocus={() => router.prefetch(route.href)}
                   onClick={() => {
                     if (!current) setPendingHref(route.href);
+                    setSidebarOpen(false);
                   }}
                 >
                   <span>{route.label}</span>
@@ -161,8 +197,11 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 className="btn btn-secondary"
-                style={{ height: '26px', fontSize: '11.5px', flex: 1 }}
-                onClick={logout}
+                style={{ minHeight: '32px', fontSize: '11.5px', flex: 1 }}
+                onClick={() => {
+                  setSidebarOpen(false);
+                  logout();
+                }}
               >
                 Sign out
               </button>
@@ -170,8 +209,11 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 className="btn btn-secondary"
-                style={{ height: '26px', fontSize: '11.5px', flex: 1 }}
-                onClick={openAuth}
+                style={{ minHeight: '32px', fontSize: '11.5px', flex: 1 }}
+                onClick={() => {
+                  setSidebarOpen(false);
+                  openAuth();
+                }}
               >
                 Sign in
               </button>
@@ -182,25 +224,40 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
 
       <div className="app-main-wrap">
         <header className="app-topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-            <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
+          <div className="app-topbar-left">
+            <button
+              type="button"
+              className="btn btn-icon app-menu-btn"
+              aria-label="Open navigation drawer"
+              aria-expanded={sidebarOpen}
+              aria-controls="app-sidebar-drawer"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <path d="M4 7h16M4 12h16M4 17h16" />
+              </svg>
+            </button>
+            <span className="mono topbar-project-prefix" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
               proj-staging-demo /
             </span>
-            <strong style={{ fontFamily: 'var(--f-display)', fontSize: '15px' }}>
+            <strong className="topbar-breadcrumb">
               {activeRoute.breadcrumb}
             </strong>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="app-topbar-right">
             <button
               type="button"
-              className="btn btn-secondary"
-              style={{ height: '32px' }}
+              className="btn btn-secondary topbar-search-btn"
               onClick={openCmdk}
               aria-label="Open command palette"
             >
-              <span>Search</span>
-              <span className="kbd-chip" translate="no">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.5-3.5" />
+              </svg>
+              <span className="topbar-search-label">Search</span>
+              <span className="kbd-chip topbar-cmdk-chip" translate="no">
                 ⌘&nbsp;K
               </span>
             </button>
@@ -226,13 +283,12 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
             <Link
               href="/"
               prefetch={true}
-              className="btn btn-secondary"
-              style={{ height: '32px' }}
+              className="btn btn-secondary topbar-back-btn"
               onMouseEnter={() => router.prefetch('/')}
               onFocus={() => router.prefetch('/')}
               onClick={() => setPendingHref('/')}
             >
-              Back to Website
+              <span className="topbar-back-full">Back to </span>Website
             </Link>
           </div>
           {pendingHref ? <div className="route-loading-bar" aria-hidden="true" /> : null}

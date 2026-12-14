@@ -18,6 +18,9 @@ const HeroBackdrop = React.memo(function HeroBackdrop() {
         <div className="ambient-aura aura-warm" />
         <div className="ambient-aura aura-teal" />
         <div className="ambient-aura aura-peach" />
+        <span className="hero-grid-beam beam-h-1" />
+        <span className="hero-grid-beam beam-h-2" />
+        <span className="hero-grid-beam beam-v-1" />
         <span className="hero-signal-dot warm" />
         <span className="hero-signal-dot teal" />
       </div>
@@ -41,6 +44,36 @@ const HeroBackdrop = React.memo(function HeroBackdrop() {
           stroke="var(--pulse-teal)"
           strokeWidth="1"
           opacity="0.22"
+        />
+        <path
+          className="hero-wave-pulse pulse-1"
+          d="M-40 420 C 320 260, 620 480, 980 280 C 1200 160, 1340 190, 1480 90"
+          fill="none"
+          stroke="var(--pulse-teal)"
+          strokeWidth="2"
+          strokeLinecap="round"
+          pathLength={1000}
+          strokeDasharray="85 915"
+        />
+        <path
+          className="hero-wave-pulse pulse-2"
+          d="M-40 450 C 340 290, 640 500, 1000 310 C 1220 190, 1360 220, 1480 120"
+          fill="none"
+          stroke="var(--pulse-warm)"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          pathLength={1000}
+          strokeDasharray="85 915"
+        />
+        <path
+          className="hero-wave-pulse pulse-3"
+          d="M-40 480 C 360 320, 660 520, 1020 340 C 1240 220, 1380 250, 1480 150"
+          fill="none"
+          stroke="var(--pulse-teal)"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          pathLength={1000}
+          strokeDasharray="85 915"
         />
       </svg>
     </>
@@ -111,7 +144,7 @@ export function HeroSection() {
   const coords = sc.cursors[stageStep] ?? sc.cursors[0];
 
   return (
-    <section ref={sectionRef} className="hero-section" id="home">
+    <section ref={sectionRef} className={inView ? 'hero-section' : 'hero-section offscreen'} id="home">
       <HeroBackdrop />
 
       <div className="container hero-grid">

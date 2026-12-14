@@ -209,8 +209,8 @@ export default function SettingsPage() {
                 borderColor: healthState.ok ? 'var(--brand-border)' : 'rgba(220, 38, 38, 0.28)',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                <strong style={{ fontSize: '12.5px', color: 'var(--ink)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <strong style={{ fontSize: '12.5px', color: 'var(--ink)', overflowWrap: 'anywhere' }}>
                   Health Probe ({healthState.checkedUrl})
                 </strong>
                 <span className={`badge ${healthState.ok ? 'badge-ok' : 'badge-err'}`}>
@@ -241,7 +241,7 @@ export default function SettingsPage() {
               Authenticate with the FastAPI JWT session to run live Playwright sessions and guarded repository actions.
             </p>
             <div className="info-box" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <span style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>Current Identity</span>
                 <span className={`badge ${user ? 'badge-ok' : ''}`}>
                   {user ? 'Authenticated' : 'Sandbox Guest'}
@@ -273,13 +273,13 @@ export default function SettingsPage() {
               Switch between Warm Porcelain Light mode and Warm Obsidian Dark mode, or pause ambient motion. Preferences persist locally.
             </p>
             <div className="info-box" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', fontSize: '12.5px' }}>
                 <span>Active Theme</span>
                 <strong className="mono">
                   {theme === 'light' ? 'Warm Porcelain Light' : 'Warm Obsidian Dark'}
                 </strong>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', fontSize: '12.5px' }}>
                 <span>Ambient Motion</span>
                 <strong className="mono">{motion === 'running' ? 'Running' : 'Paused'}</strong>
               </div>

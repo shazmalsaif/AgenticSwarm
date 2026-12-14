@@ -302,7 +302,7 @@ function LaunchRunContent() {
             }}
           >
             <h2 style={{ fontSize: '18px' }}>Configure Swarm Run</h2>
-            <div style={{ display: 'flex', gap: '6px' }}>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -408,11 +408,12 @@ function LaunchRunContent() {
 
           <div className="field-group">
             <label htmlFor="run-objective-input">QA Objectives</label>
-            <div style={{ display: 'flex', gap: '8px' }}>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
               <input
                 id="run-objective-input"
                 type="text"
                 className="input"
+                style={{ flex: '1 1 180px', minWidth: 0 }}
                 autoComplete="off"
                 placeholder="Add objective e.g. Verify promo code edge cases…"
                 value={objectiveInput}
@@ -444,7 +445,7 @@ function LaunchRunContent() {
                 <button
                   key={`${obj}-${idx}`}
                   type="button"
-                  className="badge"
+                  className="badge badge-wrap"
                   onClick={() => removeObjective(idx)}
                   aria-label={`Remove objective ${obj}`}
                 >
@@ -491,6 +492,7 @@ function LaunchRunContent() {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              flexWrap: 'wrap',
               gap: '8px',
             }}
           >

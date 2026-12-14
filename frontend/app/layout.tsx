@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from 'next/font/google';
 import { AppProvider } from '@/components/AppProvider';
 import { GlobalOverlays } from '@/components/GlobalOverlays';
 import './globals.css';
+import './hero-motion.css';
 
 const geistSans = Geist({
   subsets: ['latin'],
