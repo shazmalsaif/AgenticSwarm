@@ -82,5 +82,5 @@ skills-lock.json
 .antigravityignore
 
 # Legacy Frontend & UI Prototypes
-/frontend/
+
 /ui-redesign/
