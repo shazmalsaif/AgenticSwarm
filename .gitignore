@@ -81,6 +81,5 @@ Agentich swarm backup/
 skills-lock.json
 .antigravityignore
 
-# Legacy Frontend & UI Prototypes
-
+# UI Prototypes
 /ui-redesign/

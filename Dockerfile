@@ -22,7 +22,6 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 # Copy application source
 COPY backend /app/backend
-COPY frontend /app/frontend
 
 # Hugging Face Spaces runs containers as UID 1000
 RUN useradd -m -u 1000 user \

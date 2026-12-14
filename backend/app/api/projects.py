@@ -9,7 +9,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..agent.persona_agent import PersonaAgent
-from ..agent.planner_agent import PlannerAgent, list_available_models, parse_provider_and_model
+from ..agent.planner_agent import PlannerAgent, list_available_models
 from ..browser.playwright_runner import PlaywrightRunner
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
@@ -186,7 +186,12 @@ def generate_project_plan(
     opts = payload or ProjectPlanPreviewRequest()
 
     catalog = list_available_models()
-    resolved_provider, resolved_model = parse_provider_and_model(opts.provider, opts.model_name)
+    resolved_provider = (opts.provider or "").strip()
+    resolved_model = (opts.model_name or "").strip()
+    if resolved_model and not resolved_provider and ":" in resolved_model:
+        prefix, rest = resolved_model.split(":", 1)
+        resolved_provider = prefix.strip()
+        resolved_model = rest.strip()
     if not resolved_provider:
         resolved_provider = str(catalog["default_provider"])
     if not resolved_model:
@@ -200,15 +205,12 @@ def generate_project_plan(
         )
         dom_summary = captured.get("dom_summary") or captured.get("dom_snapshot")
 
-    try:
-        planner = PlannerAgent(provider=resolved_provider, model_name=resolved_model)
-        plan = planner.create_test_plan(
-            target_url=project.target_url,
-            dom_summary=dom_summary,
-            objectives=opts.objectives,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    planner = PlannerAgent(provider=resolved_provider, model_name=resolved_model)
+    plan = planner.create_test_plan(
+        target_url=project.target_url,
+        dom_summary=dom_summary,
+        objectives=opts.objectives,
+    )
 
     persona_agent = PersonaAgent(provider=resolved_provider, model_name=resolved_model)
     personas = persona_agent.generate_personas(

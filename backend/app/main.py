@@ -207,6 +207,6 @@ app.include_router(test_runs_router)
 # Serve Frontend Static Assets
 # ---------------------------------------------------------------------------
 FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
-if FRONTEND_DIR.exists():
+if (FRONTEND_DIR / "index.html").is_file():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
 
