@@ -493,11 +493,15 @@ class TriageAgent:
 
     def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
         target_url = state.get("target_url", "")
-        raw_failures: list[Any] = list(state.get("raw_failures") or [])
-        if not raw_failures and state.get("navigation_results"):
-            for nav in state["navigation_results"]:
-                if isinstance(nav, dict):
-                    raw_failures.extend(nav.get("failures") or [])
+        pending: list[Any] = list(state.get("pending_failures") or [])
+        if pending:
+            raw_failures = pending
+        else:
+            raw_failures = list(state.get("raw_failures") or [])
+            if not raw_failures and state.get("navigation_results"):
+                for nav in state["navigation_results"]:
+                    if isinstance(nav, dict):
+                        raw_failures.extend(nav.get("failures") or [])
         result_state = self._graph.invoke(
             {
                 "raw_failures": raw_failures,
@@ -506,10 +510,32 @@ class TriageAgent:
                 "dom_snapshot": state.get("dom_snapshot") or state.get("dom_summary"),
             }
         )
+        new_report = result_state["triage_report"].model_dump()
+        new_diagnoses: list[dict[str, Any]] = list(new_report.get("diagnoses") or [])
+        prior_report = state.get("triage_report") or {}
+        if isinstance(prior_report, dict) and prior_report.get("diagnoses"):
+            by_id: dict[str, dict[str, Any]] = {}
+            for diag in prior_report.get("diagnoses") or []:
+                if isinstance(diag, dict):
+                    by_id[str(diag.get("failure_id") or len(by_id))] = diag
+            for diag in new_diagnoses:
+                if isinstance(diag, dict):
+                    by_id[str(diag.get("failure_id") or len(by_id))] = diag
+            merged_diagnoses = list(by_id.values())
+            merged_report = {
+                **new_report,
+                "total_failures": len(merged_diagnoses),
+                "healing_candidates": sum(1 for d in merged_diagnoses if d.get("needs_healing")),
+                "diagnoses": merged_diagnoses,
+            }
+        else:
+            merged_report = new_report
         return {
-            "triage_report": result_state["triage_report"].model_dump(),
+            "triage_report": merged_report,
+            "last_triage_diagnoses": new_diagnoses,
             "healing_candidates": result_state["healing_candidates"],
             "needs_healing": result_state["needs_healing"],
+            "pending_failures": [],
             "current_agent": "triage",
         }
 

@@ -14,7 +14,12 @@ from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent, build_swarm_graph
 from ..agent.planner_agent import list_available_models
-from ..browser.playwright_runner import PlaywrightRunner
+from ..browser.playwright_runner import (
+    BrowserSession,
+    PlaywrightRunConfig,
+    PlaywrightRunner,
+    _has_playwright_chromium,
+)
 from ..browser.trace_manager import get_stream_manager, get_trace_manager
 from .findings import record_finding_from_run
 from .projects import _PROJECTS
@@ -139,32 +144,72 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
 
     dom_snapshot = payload.dom_snapshot
     dom_summary = payload.dom_summary
-    if not dom_snapshot and not dom_summary:
-        captured = PlaywrightRunner().capture_dom_snapshot(
-            target_url=resolved_url,
-            use_live_browser=payload.use_live_browser,
-            stream_id=payload.stream_id,
-        )
-        dom_snapshot = captured.get("dom_snapshot")
-        dom_summary = captured.get("dom_summary") or dom_snapshot
+    preflight_failures: list[dict[str, Any]] = []
+    use_shared_session = (
+        payload.use_live_browser
+        and _has_playwright_chromium()
+        and "staging.store.nexus" not in resolved_url
+    )
 
     swarm = build_swarm_graph(provider=resolved_provider, model_name=resolved_model)
     initial_state: dict[str, Any] = {
         "target_url": resolved_url,
-        "dom_summary": dom_summary or dom_snapshot,
-        "dom_snapshot": dom_snapshot or dom_summary,
         "objectives": list(payload.objectives),
         "persona_count": payload.persona_count,
         "use_live_browser": payload.use_live_browser,
         "record_traces": payload.record_traces,
+        "max_heal_retries_per_goal": 1,
         "run_id": run_id,
         "stream_id": payload.stream_id,
     }
     if payload.raw_failures:
         initial_state["raw_failures"] = [dict(f) for f in payload.raw_failures]
 
+    session: Optional[BrowserSession] = None
     try:
-        final_state = swarm.invoke(initial_state)
+        if use_shared_session:
+            session = BrowserSession(
+                target_url=resolved_url,
+                run_id=run_id,
+                stream_id=payload.stream_id,
+                config=PlaywrightRunConfig(use_live_browser=True, record_traces=payload.record_traces),
+            )
+            try:
+                session.start()
+            except Exception as pre_exc:
+                if session.preflight_failure_evidence:
+                    preflight_failures.append(session.preflight_failure_evidence)
+                else:
+                    preflight_failures.append(
+                        {
+                            "failure_id": "PREFLIGHT-ERR",
+                            "scenario_id": "PREFLIGHT",
+                            "scenario_title": "Session Pre-Flight",
+                            "target_url": resolved_url,
+                            "current_url": str(getattr(session.page, "url", "") or "about:blank"),
+                            "error_message": str(pre_exc),
+                            "blocking_overlay": "#intro-overlay" if "intro-overlay" in str(pre_exc).lower() else None,
+                        }
+                    )
+            if not dom_snapshot and not dom_summary and session.page is not None:
+                live_state, compact_dom, _ = session.observe(force_refresh=True)
+                dom_snapshot = live_state.get("dom_excerpt")
+                dom_summary = compact_dom or dom_snapshot
+            initial_state["browser_session"] = session
+            if preflight_failures:
+                initial_state["raw_failures"] = [*list(initial_state.get("raw_failures") or []), *preflight_failures]
+        elif not dom_snapshot and not dom_summary:
+            captured = PlaywrightRunner().capture_dom_snapshot(
+                target_url=resolved_url,
+                use_live_browser=payload.use_live_browser,
+                stream_id=payload.stream_id,
+            )
+            dom_snapshot = captured.get("dom_snapshot")
+            dom_summary = captured.get("dom_summary") or dom_snapshot
+
+        initial_state["dom_summary"] = dom_summary or dom_snapshot
+        initial_state["dom_snapshot"] = dom_snapshot or dom_summary
+        final_state = swarm.invoke(initial_state, config={"recursion_limit": 80})
     except Exception:
         if payload.stream_id:
             stream_mgr.complete_stream(
@@ -174,22 +219,29 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
                 message="AgentSwarm execution failed.",
             )
         raise
+    finally:
+        if session is not None:
+            session.close()
 
     test_plan = final_state.get("test_plan") or {}
     personas = final_state.get("personas") or {}
     navigation_results = final_state.get("navigation_results") or []
+    if session is not None and session.video_url and navigation_results and isinstance(navigation_results[0], dict):
+        navigation_results[0]["video_url"] = session.video_url
     triage_report = final_state.get("triage_report") or {}
     healing_report = final_state.get("healing_report")
 
     raw_failures: list[dict[str, Any]] = list(final_state.get("raw_failures") or [])
     diagnoses: list[dict[str, Any]] = list(triage_report.get("diagnoses") or [])
+    diagnoses_by_id = {d.get("failure_id"): d for d in diagnoses if isinstance(d, dict) and d.get("failure_id")}
     suggestions: list[dict[str, Any]] = list((healing_report or {}).get("suggestions") or [])
     suggestions_by_id = {s.get("failure_id"): s for s in suggestions if isinstance(s, dict) and s.get("failure_id")}
 
     finding_ids: list[str] = []
     for idx, failure in enumerate(raw_failures):
-        diag = diagnoses[idx] if idx < len(diagnoses) else None
-        fid = (diag or {}).get("failure_id") or failure.get("failure_id")
+        raw_fid = failure.get("failure_id")
+        diag = diagnoses_by_id.get(raw_fid) or (diagnoses[idx] if idx < len(diagnoses) else None)
+        fid = (diag or {}).get("failure_id") or raw_fid
         patch = suggestions_by_id.get(fid)
         recorded = record_finding_from_run(
             failure,

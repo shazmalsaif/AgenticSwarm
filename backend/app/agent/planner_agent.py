@@ -66,10 +66,22 @@ def parse_provider_and_model(
 
 AVAILABLE_MODELS: list[dict[str, str]] = [
     {
+        "id": "google_genai:gemini-helium",
+        "provider": "google_genai",
+        "model_name": "gemini-helium",
+        "label": "Gemini Helium • Google AI Studio Free Tier (Recommended)",
+    },
+    {
+        "id": "google_genai:gemini-4-hydrogen",
+        "provider": "google_genai",
+        "model_name": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen • Google AI Studio Free Tier",
+    },
+    {
         "id": "openrouter:openrouter/free",
         "provider": "openrouter",
         "model_name": "openrouter/free",
-        "label": "OpenRouter Free • Auto Free Router (Recommended)",
+        "label": "OpenRouter Free • Auto Free Router",
     },
     {
         "id": "openrouter:baidu/ernie-5.5-flash-preview:free",
@@ -99,7 +111,7 @@ AVAILABLE_MODELS: list[dict[str, str]] = [
         "id": "google_genai:gemini-3.8-flash",
         "provider": "google_genai",
         "model_name": "gemini-3.8-flash",
-        "label": "Gemini 3.8 Flash — Latest & Recommended",
+        "label": "Gemini 3.8 Flash",
     },
     {
         "id": "google_genai:gemini-3.8-pro",
@@ -251,14 +263,14 @@ def list_available_models() -> dict[str, Any]:
 
     if env_provider and configured_providers.get(env_provider):
         default_provider = env_provider
-    elif configured_providers["openrouter"]:
-        default_provider = "openrouter"
     elif configured_providers["google_genai"]:
         default_provider = "google_genai"
+    elif configured_providers["openrouter"]:
+        default_provider = "openrouter"
     elif configured_providers["openai"]:
         default_provider = "openai"
     else:
-        default_provider = "openrouter"
+        default_provider = "google_genai"
 
     discovered_google = _discover_google_models() if configured_providers["google_genai"] else []
 
@@ -273,12 +285,12 @@ def list_available_models() -> dict[str, Any]:
             default_model = explicit_gemini
         elif discovered_google:
             preferred = [
-                m for m in ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.8-pro", "gemini-2.5-pro")
+                m for m in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash")
                 if m in discovered_google
             ]
             default_model = preferred[0] if preferred else discovered_google[0]
         else:
-            default_model = "gemini-3.8-flash"
+            default_model = "gemini-helium"
     elif default_provider == "openai":
         default_model = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
     else:
@@ -955,10 +967,10 @@ def resolve_chat_model(
             raw_provider = "google_genai"
         elif explicit_key.startswith("sk-"):
             raw_provider = "openai"
-        elif os.getenv("OPENROUTER_API_KEY"):
-            raw_provider = "openrouter"
         elif os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
             raw_provider = "google_genai"
+        elif os.getenv("OPENROUTER_API_KEY"):
+            raw_provider = "openrouter"
         elif os.getenv("OPENAI_API_KEY"):
             raw_provider = "openai"
 
@@ -981,7 +993,7 @@ def resolve_chat_model(
             resolved_key = (explicit_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
             if not resolved_key:
                 return None
-            resolved_model = (parsed_model or os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3.8-flash").strip()
+            resolved_model = (parsed_model or os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-helium").strip()
             if resolved_model in _UNAVAILABLE_MODELS and _WORKING_GOOGLE_MODEL:
                 resolved_model = _WORKING_GOOGLE_MODEL
             return init_chat_model(
@@ -1040,10 +1052,15 @@ def invoke_with_model_fallback(
     if not eff_provider:
         if _ENV_PATH.exists():
             load_dotenv(dotenv_path=_ENV_PATH, override=True)
-        if os.getenv("OPENROUTER_API_KEY"):
-            eff_provider = "openrouter"
+        env_provider = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+        if env_provider in ("google", "gemini"):
+            env_provider = "google_genai"
+        if env_provider:
+            eff_provider = env_provider
         elif os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
             eff_provider = "google_genai"
+        elif os.getenv("OPENROUTER_API_KEY"):
+            eff_provider = "openrouter"
         elif os.getenv("OPENAI_API_KEY"):
             eff_provider = "openai"
 
@@ -1052,7 +1069,7 @@ def invoke_with_model_fallback(
         or (
             _WORKING_OPENROUTER_MODEL or "openrouter/free"
             if eff_provider == "openrouter"
-            else (_WORKING_GOOGLE_MODEL or "gemini-3.8-flash")
+            else (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or _WORKING_GOOGLE_MODEL or "gemini-helium")
         )
     ).strip()
 
@@ -1099,7 +1116,7 @@ def invoke_with_model_fallback(
             ]
         elif eff_provider == "google_genai":
             suggested = re.findall(r"models/([a-zA-Z0-9._-]+)", err_str)
-            pool = [*suggested, "gemini-2.0-flash", "gemini-2.5-pro", "gemini-3.8-pro", "gemini-3.8-flash", *_discover_google_models(api_key)]
+            pool = [*suggested, "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash", *_discover_google_models(api_key)]
         else:
             raise
 

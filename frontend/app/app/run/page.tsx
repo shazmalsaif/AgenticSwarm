@@ -45,7 +45,7 @@ function parseModelSelection(selection: string): {
 } {
   const idx = selection.indexOf(':');
   if (idx <= 0) {
-    return { provider: 'google_genai', modelName: 'gemini-2.5-flash' };
+    return { provider: 'google_genai', modelName: 'gemini-helium' };
   }
   return {
     provider: selection.slice(0, idx),
@@ -94,7 +94,7 @@ function LaunchRunContent() {
   );
   const [modelOptions, setModelOptions] = useState<ModelOption[]>(DEFAULT_MODELS);
   const [selectedModelId, setSelectedModelId] = useState<string>(
-    `${DEFAULT_MODELS[1]?.provider ?? 'google_genai'}:${DEFAULT_MODELS[1]?.model_name ?? 'gemini-2.5-flash'}`,
+    `${DEFAULT_MODELS[0]?.provider ?? 'google_genai'}:${DEFAULT_MODELS[0]?.model_name ?? 'gemini-helium'}`,
   );
   const [liveRepos, setLiveRepos] = useState<RepositoryResponse[] | null>(null);
   const [personaCount, setPersonaCount] = useState<number>(3);

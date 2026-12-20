@@ -62,7 +62,7 @@ export default function AgentsPage() {
   const { dataMode, apiUrl, showToast } = useApp();
 
   const [models, setModels] = useState<ModelOption[]>(DEFAULT_MODELS);
-  const [defaultModelLabel, setDefaultModelLabel] = useState<string>('google_genai / gemini-2.5-flash');
+  const [defaultModelLabel, setDefaultModelLabel] = useState<string>('google_genai / gemini-helium');
   const [modelsLoading, setModelsLoading] = useState<boolean>(false);
   const [modelsFallback, setModelsFallback] = useState<boolean>(false);
 
@@ -78,7 +78,7 @@ export default function AgentsPage() {
   useEffect(() => {
     if (dataMode !== 'live') {
       setModels(DEFAULT_MODELS);
-      setDefaultModelLabel('google_genai / gemini-2.5-flash');
+      setDefaultModelLabel('google_genai / gemini-helium');
       setModelsFallback(false);
       setModelsLoading(false);
       return;

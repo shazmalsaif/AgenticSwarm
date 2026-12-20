@@ -272,7 +272,7 @@ export const CAT_POLICY: Record<FindingCategory, string> = {
 };
 
 export const PROV_PAYLOADS: Record<string, string> = {
-  google_genai: '{ "provider": "google_genai", "model_name": "gemini-2.5-flash" }',
+  google_genai: '{ "provider": "google_genai", "model_name": "gemini-helium" }',
   openai: '{ "provider": "openai", "model_name": "gpt-4o-mini" }',
   openrouter: '{ "provider": "openrouter", "model_name": "openrouter/free" }',
   deterministic: '{ "provider": "deterministic", "model_name": "rule-engine" }',
@@ -422,17 +422,17 @@ export const TRACE_STEPS: TraceStepItem[] = [
 
 export const DEFAULT_MODELS: ModelOption[] = [
   {
-    id: 'openrouter:openrouter/free',
-    provider: 'openrouter',
-    model_name: 'openrouter/free',
-    label: 'OpenRouter Free • Auto Free Router (Recommended)',
+    id: 'google_genai:gemini-helium',
+    provider: 'google_genai',
+    model_name: 'gemini-helium',
+    label: 'Gemini Helium • Google AI Studio Free (Recommended)',
     configured: true,
   },
   {
-    id: 'google_genai:gemini-2.5-flash',
-    provider: 'google_genai',
-    model_name: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
+    id: 'openrouter:openrouter/free',
+    provider: 'openrouter',
+    model_name: 'openrouter/free',
+    label: 'OpenRouter Free • Auto Free Router',
     configured: true,
   },
   {

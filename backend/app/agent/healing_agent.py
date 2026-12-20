@@ -102,6 +102,21 @@ class SwarmGraphState(TypedDict, total=False):
     needs_healing: bool
     healing_report: dict[str, Any]
     current_agent: str
+    next_agent: str
+    supervisor_phase: str
+    goal_queue: list[dict[str, Any]]
+    current_goal_index: int
+    current_goal: Optional[dict[str, Any]]
+    assigned_persona: Optional[dict[str, Any]]
+    healed_locator_hint: Optional[str]
+    goal_retries: dict[str, int]
+    max_heal_retries_per_goal: int
+    pending_failures: list[dict[str, Any]]
+    last_goal_result: Optional[dict[str, Any]]
+    last_goal_failures: list[dict[str, Any]]
+    last_triage_diagnoses: list[dict[str, Any]]
+    last_healing_suggestions: list[dict[str, Any]]
+    supervisor_history: list[str]
 
 
 class HealingAgent:
@@ -462,7 +477,31 @@ class HealingAgent:
                 if isinstance(raw, dict) and raw.get("failed_selector") and (not heal_ids or raw.get("failure_id") in heal_ids):
                     candidates.append(raw)
         report = self.heal_batch(candidates, target_url=target_url, repo_id=repo_id)
-        return {"healing_report": report.model_dump(), "current_agent": "healing"}
+        new_report = report.model_dump()
+        new_suggestions: list[dict[str, Any]] = list(new_report.get("suggestions") or [])
+        prior_report = state.get("healing_report") or {}
+        if isinstance(prior_report, dict) and prior_report.get("suggestions"):
+            by_id: dict[str, dict[str, Any]] = {}
+            for sug in prior_report.get("suggestions") or []:
+                if isinstance(sug, dict):
+                    by_id[str(sug.get("failure_id") or len(by_id))] = sug
+            for sug in new_suggestions:
+                if isinstance(sug, dict):
+                    by_id[str(sug.get("failure_id") or len(by_id))] = sug
+            merged_suggestions = list(by_id.values())
+            merged_report = {
+                **new_report,
+                "total_healed": len(merged_suggestions),
+                "suggestions": merged_suggestions,
+            }
+        else:
+            merged_report = new_report
+        return {
+            "healing_report": merged_report,
+            "last_healing_suggestions": new_suggestions,
+            "healing_candidates": [],
+            "current_agent": "healing",
+        }
 
 
 def healing_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -474,10 +513,17 @@ def build_swarm_graph(
     provider: Optional[str] = None,
     model_name: Optional[str] = None,
     api_key: Optional[str] = None,
+    *,
+    planner_agent: Optional[Any] = None,
+    persona_agent: Optional[Any] = None,
+    navigator_agent: Optional[Any] = None,
+    triage_agent: Optional[Any] = None,
+    healing_agent: Optional[Any] = None,
 ):
     """
-    Build and compile the end-to-end AgentSwarm LangGraph workflow:
-    planner -> persona -> navigator (single-session autonomous loop) -> triage --(needs_healing)--> healing -> END
+    Build and compile the Hub-and-Spoke AgentSwarm LangGraph workflow:
+    planner_supervisor (Team Lead) dispatches persona, navigator, triage, and healing as subagents
+    with bounded closed-loop self-healing verification (max_heal_retries_per_goal = 1).
     """
     from ..browser.trace_manager import get_stream_manager
     from .navigator_agent import NavigatorAgent
@@ -485,78 +531,341 @@ def build_swarm_graph(
     from .planner_agent import PlannerAgent
     from .triage_agent import TriageAgent
 
-    planner = PlannerAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
-    persona = PersonaAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
-    navigator = NavigatorAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
-    triage = TriageAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
-    healing = HealingAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    planner = planner_agent or PlannerAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    persona = persona_agent or PersonaAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    navigator = navigator_agent or NavigatorAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    triage = triage_agent or TriageAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    healing = healing_agent or HealingAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
 
-    def _wrap_stage(stage_name: str, stage_idx: int, start_msg: str, fn):
+    def _goal_id(goal: Optional[dict[str, Any]], idx: int = 0) -> str:
+        if isinstance(goal, dict):
+            return str(goal.get("goal_id") or goal.get("scenario_id") or f"GOAL-{idx + 1:02d}")
+        return f"GOAL-{idx + 1:02d}"
+
+    def _pick_persona_for_goal(goal: dict[str, Any], goal_idx: int, personas_dict: dict[str, Any]) -> Optional[dict[str, Any]]:
+        p_list = [p for p in (personas_dict.get("personas") or []) if isinstance(p, dict)]
+        if not p_list:
+            return None
+        gid = _goal_id(goal, goal_idx)
+        for p in p_list:
+            targets = p.get("target_scenarios") or []
+            if gid in targets:
+                return p
+        return p_list[goal_idx % len(p_list)]
+
+    def _merge_raw_failures(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        seen: dict[str, int] = {}
+        for item in [*existing, *incoming]:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("failure_id") or "")
+            if fid and fid in seen:
+                merged[seen[fid]] = item
+            else:
+                if fid:
+                    seen[fid] = len(merged)
+                merged.append(item)
+        return merged
+
+    def _dispatch_next_goal_or_finish(
+        state: SwarmGraphState,
+        next_idx: int,
+        goal_queue: list[dict[str, Any]],
+        personas_dict: dict[str, Any],
+        raw_failures: list[dict[str, Any]],
+        history: list[str],
+        stream_mgr: Optional[Any],
+        stream_id: Optional[str],
+    ) -> dict[str, Any]:
+        if next_idx < len(goal_queue):
+            goal = goal_queue[next_idx]
+            assigned = _pick_persona_for_goal(goal, next_idx, personas_dict)
+            gid = _goal_id(goal, next_idx)
+            pname = assigned.get("name", "Default QA") if isinstance(assigned, dict) else "Default QA"
+            history.append(f"supervisor->navigator:{gid}({pname})")
+            if stream_mgr and stream_id:
+                stream_mgr.push_log(stream_id, "Planner Supervisor", f"Dispatching {gid} to Navigator as '{pname}'.", status="info")
+            return {
+                "current_goal_index": next_idx,
+                "current_goal": goal,
+                "assigned_persona": assigned,
+                "healed_locator_hint": None,
+                "raw_failures": raw_failures,
+                "pending_failures": [],
+                "next_agent": "navigator",
+                "supervisor_history": history,
+                "current_agent": "planner_supervisor",
+            }
+        if raw_failures and not state.get("triage_report"):
+            history.append("supervisor->triage:prefilled_failures")
+            if stream_mgr and stream_id:
+                stream_mgr.push_log(stream_id, "Planner Supervisor", f"Sending {len(raw_failures)} pre-supplied failure(s) to Triage Agent.", status="info")
+            return {
+                "current_goal": None,
+                "assigned_persona": None,
+                "healed_locator_hint": None,
+                "raw_failures": raw_failures,
+                "pending_failures": list(raw_failures),
+                "next_agent": "triage",
+                "supervisor_history": history,
+                "current_agent": "planner_supervisor",
+            }
+        history.append("supervisor->finish")
+        if stream_mgr and stream_id:
+            stream_mgr.push_log(stream_id, "Planner Supervisor", "All goals completed. Wrapping up swarm run.", status="success")
+        return {
+            "current_goal": None,
+            "assigned_persona": None,
+            "healed_locator_hint": None,
+            "raw_failures": raw_failures,
+            "pending_failures": [],
+            "supervisor_phase": "done",
+            "next_agent": "finish",
+            "supervisor_history": history,
+            "current_agent": "planner_supervisor",
+        }
+
+    def _emit_stage_output(stage_name: str, out: dict[str, Any], stream_mgr: Optional[Any], stream_id: Optional[str]) -> None:
+        if not stream_mgr or not stream_id or not isinstance(out, dict):
+            return
+        if stage_name == "planner" and out.get("test_plan"):
+            tp = out["test_plan"]
+            goals = tp.get("goals") or tp.get("scenarios") or []
+            gen_by = tp.get("generated_by", "agent")
+            titles = ", ".join(g.get("title", "Goal") for g in goals[:4])
+            stream_mgr.update_partial(stream_id, "test_plan", tp)
+            if str(gen_by).startswith("deterministic"):
+                reason = out.get("planner_error") or "Deterministic fallback."
+                stream_mgr.push_log(stream_id, "Planner Agent", f"Goal planning fallback ({reason}) -> {len(goals)} goal(s): {titles}", status="warning")
+            else:
+                stream_mgr.push_log(stream_id, "Planner Agent", f"Autonomously set {len(goals)} goal(s) via {gen_by}: {titles}", status="success")
+        elif stage_name == "persona" and out.get("personas"):
+            pr = out["personas"]
+            p_list = pr.get("personas") or []
+            stream_mgr.update_partial(stream_id, "personas", pr)
+            stream_mgr.push_log(stream_id, "Persona Agent", f"Synthesized {len(p_list)} persona(s) via {pr.get('generated_by', 'agent')}.", status="success")
+        elif stage_name == "navigator" and out.get("navigation_results") is not None:
+            nav = out["navigation_results"]
+            stream_mgr.update_partial(stream_id, "navigation_results", nav)
+            last_res = out.get("last_goal_result") or {}
+            if isinstance(last_res, dict) and last_res.get("scenario_id"):
+                st = str(last_res.get("overall_status") or "failed")
+                stream_mgr.push_log(
+                    stream_id,
+                    "Navigator Agent",
+                    f"Finished {last_res['scenario_id']}: {st.upper()}.",
+                    status="success" if st == "passed" else "warning",
+                )
+        elif stage_name == "triage" and out.get("triage_report"):
+            tr = out["triage_report"]
+            stream_mgr.update_partial(stream_id, "triage_report", tr)
+            diags = out.get("last_triage_diagnoses") or tr.get("diagnoses") or []
+            stream_mgr.push_log(
+                stream_id,
+                "Triage Agent",
+                f"Triaged {len(diags)} failure(s) ({len(out.get('healing_candidates') or [])} healing candidate(s)).",
+                status="info" if diags else "success",
+            )
+        elif stage_name == "healing" and out.get("healing_report"):
+            hr = out["healing_report"]
+            stream_mgr.update_partial(stream_id, "healing_report", hr)
+            new_sugs = out.get("last_healing_suggestions") or hr.get("suggestions") or []
+            stream_mgr.push_log(stream_id, "Healing Agent", f"Synthesized {len(new_sugs)} locator patch(es).", status="success")
+
+    def _wrap_subagent(stage_name: str, stage_idx: int, phase_after: str, start_msg: str, fn):
         def _wrapped(state: SwarmGraphState) -> dict[str, Any]:
             stream_id = state.get("stream_id")
             stream_mgr = get_stream_manager() if stream_id else None
             if stream_mgr and stream_id:
                 stream_mgr.update_stage(stream_id, stage_name, start_msg, stage_index=stage_idx)
                 stream_mgr.push_log(stream_id, f"{stage_name.title()} Agent", start_msg, status="info")
-
-            out = fn(state)
-
-            if stream_mgr and stream_id and isinstance(out, dict):
-                if stage_name == "planner" and out.get("test_plan"):
-                    tp = out["test_plan"]
-                    goals = tp.get("goals") or tp.get("scenarios") or []
-                    gen_by = tp.get("generated_by", "agent")
-                    titles = ", ".join(g.get("title", "Goal") for g in goals[:4])
-                    stream_mgr.update_partial(stream_id, "test_plan", tp)
-                    if str(gen_by).startswith("deterministic"):
-                        reason = out.get("planner_error") or "Deterministic fallback."
-                        stream_mgr.push_log(stream_id, "Planner Agent", f"Goal planning fallback ({reason}) -> {len(goals)} goal(s): {titles}", status="warning")
-                    else:
-                        stream_mgr.push_log(stream_id, "Planner Agent", f"Autonomously set {len(goals)} goal(s) via {gen_by}: {titles}", status="success")
-                elif stage_name == "persona" and out.get("personas"):
-                    pr = out["personas"]
-                    p_list = pr.get("personas") or []
-                    stream_mgr.update_partial(stream_id, "personas", pr)
-                    stream_mgr.push_log(stream_id, "Persona Agent", f"Synthesized {len(p_list)} persona(s) via {pr.get('generated_by', 'agent')}.", status="success")
-                elif stage_name == "navigator" and out.get("navigation_results") is not None:
-                    nav = out["navigation_results"]
-                    stream_mgr.update_partial(stream_id, "navigation_results", nav)
-                    passed = sum(1 for nr in nav if nr.get("overall_status") == "passed")
-                    stuck = sum(1 for nr in nav if nr.get("overall_status") == "stuck")
-                    failed = len(nav) - passed - stuck
-                    stream_mgr.push_log(
-                        stream_id,
-                        "Navigator Agent",
-                        f"Finished {len(nav)} goal(s): {passed} passed, {failed} failed, {stuck} stuck.",
-                        status="success" if passed == len(nav) else "warning",
-                    )
-                elif stage_name == "triage" and out.get("triage_report"):
-                    tr = out["triage_report"]
-                    stream_mgr.update_partial(stream_id, "triage_report", tr)
-                    diags = tr.get("diagnoses") or []
-                    stream_mgr.push_log(stream_id, "Triage Agent", f"Triaged {len(diags)} failure(s) ({tr.get('healing_candidates', 0)} healing candidate(s)).", status="info" if diags else "success")
-                elif stage_name == "healing" and out.get("healing_report"):
-                    hr = out["healing_report"]
-                    stream_mgr.update_partial(stream_id, "healing_report", hr)
-                    stream_mgr.push_log(stream_id, "Healing Agent", f"Synthesized {len(hr.get('suggestions') or [])} locator patch(es).", status="success")
+            out = dict(fn(state) or {})
+            out["supervisor_phase"] = phase_after
+            _emit_stage_output(stage_name, out, stream_mgr, stream_id)
             return out
 
         return _wrapped
 
-    def _route_after_triage(state: SwarmGraphState) -> str:
-        return "healing" if state.get("healing_candidates") else END
+    def _planner_supervisor(state: SwarmGraphState) -> dict[str, Any]:
+        stream_id = state.get("stream_id")
+        stream_mgr = get_stream_manager() if stream_id else None
+        phase = str(state.get("supervisor_phase") or "init")
+        history = list(state.get("supervisor_history") or [])
+        goal_queue = list(state.get("goal_queue") or [])
+        personas_dict = state.get("personas") or {}
+        if hasattr(personas_dict, "model_dump"):
+            personas_dict = personas_dict.model_dump()
+        raw_failures = list(state.get("raw_failures") or [])
+        idx = int(state.get("current_goal_index", 0))
+        retries = dict(state.get("goal_retries") or {})
+        max_retries = int(state.get("max_heal_retries_per_goal", 1))
+
+        if phase in ("", "init"):
+            updates: dict[str, Any] = {}
+            tp = state.get("test_plan") or {}
+            if not tp:
+                if stream_mgr and stream_id:
+                    stream_mgr.update_stage(stream_id, "planner", "Planner Supervisor generating directional QA goals...", stage_index=0)
+                    stream_mgr.push_log(stream_id, "Planner Agent", "Planner Supervisor generating directional QA goals...", status="info")
+                plan_out = dict(planner.run_node(state) or {})
+                _emit_stage_output("planner", plan_out, stream_mgr, stream_id)
+                updates.update(plan_out)
+                tp = plan_out.get("test_plan") or {}
+            if hasattr(tp, "model_dump"):
+                tp = tp.model_dump()
+            goal_queue = [
+                g.model_dump() if hasattr(g, "model_dump") else g
+                for g in (tp.get("goals") or tp.get("scenarios") or [
+                    {"goal_id": "GOAL-01", "title": "Primary Navigation Smoke", "objective": "Verify main application view renders."}
+                ])
+            ]
+            updates["goal_queue"] = goal_queue
+            updates["goal_retries"] = retries
+            updates["navigation_results"] = list(state.get("navigation_results") or [])
+            updates["raw_failures"] = raw_failures
+            updates["pending_failures"] = []
+
+            if personas_dict and (personas_dict.get("personas") or []):
+                dispatch = _dispatch_next_goal_or_finish(state, 0, goal_queue, personas_dict, raw_failures, history, stream_mgr, stream_id)
+                updates.update(dispatch)
+                return updates
+
+            history.append("supervisor->persona")
+            updates.update({
+                "current_goal_index": 0,
+                "supervisor_phase": "planned",
+                "next_agent": "persona",
+                "supervisor_history": history,
+                "current_agent": "planner_supervisor",
+            })
+            return updates
+
+        if phase == "personas_ready":
+            return _dispatch_next_goal_or_finish(state, 0, goal_queue, personas_dict, raw_failures, history, stream_mgr, stream_id)
+
+        if phase == "navigated":
+            goal = state.get("current_goal") or {}
+            gid = _goal_id(goal, idx)
+            last_failures = list(state.get("last_goal_failures") or [])
+            merged_failures = _merge_raw_failures(raw_failures, last_failures)
+            if last_failures and retries.get(gid, 0) == 0:
+                history.append(f"supervisor->triage:{gid}")
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Planner Supervisor", f"{gid} failed — extracted {len(last_failures)} failure log(s) for Triage Agent.", status="warning")
+                return {
+                    "raw_failures": merged_failures,
+                    "pending_failures": last_failures,
+                    "next_agent": "triage",
+                    "supervisor_history": history,
+                    "current_agent": "planner_supervisor",
+                }
+            if not last_failures and retries.get(gid, 0) > 0:
+                history.append(f"supervisor:verified_heal:{gid}")
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Planner Supervisor", f"{gid} healed retry VERIFIED PASSED.", status="success")
+            return _dispatch_next_goal_or_finish(state, idx + 1, goal_queue, personas_dict, merged_failures, history, stream_mgr, stream_id)
+
+        if phase == "triaged":
+            candidates = list(state.get("healing_candidates") or [])
+            last_diags = list(state.get("last_triage_diagnoses") or [])
+            goal = state.get("current_goal")
+            gid = _goal_id(goal, idx)
+            if candidates:
+                history.append(f"supervisor->healing:{gid if goal else 'prefilled'}")
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Planner Supervisor", f"Routing {len(candidates)} selector drift candidate(s) to Healing Agent.", status="info")
+                return {
+                    "next_agent": "healing",
+                    "supervisor_history": history,
+                    "current_agent": "planner_supervisor",
+                }
+            should_overlay_retry = bool(goal) and retries.get(gid, 0) < max_retries and any(
+                isinstance(d, dict) and (d.get("category") == "OVERLAY_BLOCKING" or d.get("recommended_next_agent") == "retry_verification")
+                for d in last_diags
+            )
+            if should_overlay_retry:
+                retries[gid] = retries.get(gid, 0) + 1
+                history.append(f"supervisor->navigator_retry:{gid}:overlay")
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Planner Supervisor", f"Dispatching {gid} overlay-clear verification retry to Navigator.", status="info")
+                return {
+                    "goal_retries": retries,
+                    "healed_locator_hint": "OVERLAY_DISMISS:blocking_overlay",
+                    "next_agent": "navigator",
+                    "supervisor_history": history,
+                    "current_agent": "planner_supervisor",
+                }
+            if goal:
+                return _dispatch_next_goal_or_finish(state, idx + 1, goal_queue, personas_dict, raw_failures, history, stream_mgr, stream_id)
+            history.append("supervisor->finish")
+            return {
+                "supervisor_phase": "done",
+                "next_agent": "finish",
+                "supervisor_history": history,
+                "current_agent": "planner_supervisor",
+            }
+
+        if phase == "healed":
+            last_sugs = list(state.get("last_healing_suggestions") or [])
+            goal = state.get("current_goal")
+            gid = _goal_id(goal, idx)
+            if goal and last_sugs and retries.get(gid, 0) < max_retries:
+                retries[gid] = retries.get(gid, 0) + 1
+                hint = str(last_sugs[0].get("primary_healed_locator") or "")
+                history.append(f"supervisor->navigator_retry:{gid}:{hint}")
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Planner Supervisor", f"Dispatching {gid} healed-locator retry ({hint}) to Navigator.", status="info")
+                return {
+                    "goal_retries": retries,
+                    "healed_locator_hint": hint,
+                    "next_agent": "navigator",
+                    "supervisor_history": history,
+                    "current_agent": "planner_supervisor",
+                }
+            if goal:
+                return _dispatch_next_goal_or_finish(state, idx + 1, goal_queue, personas_dict, raw_failures, history, stream_mgr, stream_id)
+            history.append("supervisor->finish")
+            return {
+                "supervisor_phase": "done",
+                "next_agent": "finish",
+                "supervisor_history": history,
+                "current_agent": "planner_supervisor",
+            }
+
+        history.append("supervisor->finish")
+        return {
+            "supervisor_phase": "done",
+            "next_agent": "finish",
+            "supervisor_history": history,
+            "current_agent": "planner_supervisor",
+        }
+
+    def _route_from_supervisor(state: SwarmGraphState) -> str:
+        target = str(state.get("next_agent") or "finish")
+        return target if target in ("persona", "navigator", "triage", "healing") else "finish"
 
     builder = StateGraph(SwarmGraphState)
-    builder.add_node("planner", _wrap_stage("planner", 0, "Planner Agent generating directional QA goals...", planner.run_node))
-    builder.add_node("persona", _wrap_stage("persona", 1, "Persona Agent synthesizing QA test personas...", persona.run_node))
-    builder.add_node("navigator", _wrap_stage("navigator", 2, "Navigator Agent running step-by-step autonomous loop...", navigator.run_node))
-    builder.add_node("triage", _wrap_stage("triage", 3, "Triage Agent analyzing root causes...", triage.run_node))
-    builder.add_node("healing", _wrap_stage("healing", 4, "Healing Agent synthesizing resilient ARIA locators...", healing.run_node))
+    builder.add_node("planner_supervisor", _planner_supervisor)
+    builder.add_node("persona", _wrap_subagent("persona", 1, "personas_ready", "Persona Agent synthesizing QA test personas...", persona.run_node))
+    builder.add_node("navigator", _wrap_subagent("navigator", 2, "navigated", "Navigator Agent executing assigned goal...", navigator.run_node))
+    builder.add_node("triage", _wrap_subagent("triage", 3, "triaged", "Triage Agent analyzing extracted failure logs...", triage.run_node))
+    builder.add_node("healing", _wrap_subagent("healing", 4, "healed", "Healing Agent synthesizing resilient ARIA locators...", healing.run_node))
 
-    builder.add_edge(START, "planner")
-    builder.add_edge("planner", "persona")
-    builder.add_edge("persona", "navigator")
-    builder.add_edge("navigator", "triage")
-    builder.add_conditional_edges("triage", _route_after_triage, {"healing": "healing", END: END})
-    builder.add_edge("healing", END)
+    builder.add_edge(START, "planner_supervisor")
+    builder.add_conditional_edges(
+        "planner_supervisor",
+        _route_from_supervisor,
+        {
+            "persona": "persona",
+            "navigator": "navigator",
+            "triage": "triage",
+            "healing": "healing",
+            "finish": END,
+        },
+    )
+    builder.add_edge("persona", "planner_supervisor")
+    builder.add_edge("navigator", "planner_supervisor")
+    builder.add_edge("triage", "planner_supervisor")
+    builder.add_edge("healing", "planner_supervisor")
     return builder.compile()

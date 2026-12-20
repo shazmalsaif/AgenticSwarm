@@ -175,6 +175,10 @@ Open `http://localhost:3000` in your browser.
 - **Backend (Docker / Render)**: The root `Dockerfile` installs `backend/requirements.txt` and Playwright Chromium (`--with-deps chromium`), copies `backend/`, and launches Uvicorn on `${PORT:-7860}`. Configure `DATABASE_URL`, `SECRET_KEY`, your LLM API key, and optional `GITHUB_TOKEN` in your host's environment variables.
 - **Frontend (Vercel)**: In Vercel Project Settings, set the **Root Directory** to `frontend` (with **Framework Preset** set to `Next.js`) and add `NEXT_PUBLIC_API_URL` pointing to your deployed backend URL (e.g., `https://agenticswarm.onrender.com`).
 
+## MCP Architecture (Planned)
+
+AgentSwarm will expose its Hybrid Code RAG, failure diagnosis, self-healing locator synthesis, unified PR diff previews, and findings via an official Python `mcp` SDK (`FastMCP`) server in `backend/app/mcp_server.py` over both `stdio` and FastAPI Streamable HTTP (`/mcp`).
+
 ## Security & Responsible Use
 
 - Only run autonomous tests against websites and repositories you own or are explicitly authorized to test.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -107,12 +108,29 @@ class NavigatorGraphState(TypedDict, total=False):
     browser_session: Optional[Any]
     dom_summary: Optional[str]
     persona_hint: str
+    healed_locator_hint: Optional[str]
     max_steps: int
     use_live_browser: bool
     record_traces: bool
     run_id: Optional[str]
     stream_id: Optional[str]
     run_result: NavigationRunResult
+
+
+def _format_assigned_persona(persona: Optional[dict[str, Any]], fallback_personas: list[Any]) -> str:
+    if isinstance(persona, dict) and persona:
+        parts = [
+            f"{persona.get('name', 'QA Explorer')} ({persona.get('role', 'QA')}, style={persona.get('behavior_profile', 'methodical')})",
+        ]
+        if persona.get("risk_focus"):
+            parts.append(f"risk_focus={persona['risk_focus']}")
+        if persona.get("synthetic_data"):
+            compact_data = json.dumps(persona["synthetic_data"], default=str)[:260]
+            parts.append(f"synthetic_data={compact_data}")
+        return " | ".join(parts)
+    return "; ".join(
+        f"{p.get('name', 'QA')}: {p.get('risk_focus', '')}" for p in fallback_personas[:3] if isinstance(p, dict)
+    )
 
 
 class NavigatorAgent:
@@ -240,6 +258,7 @@ class NavigatorAgent:
         live_state: dict[str, Any],
         compact_dom: str,
         consecutive_failures: int,
+        healed_locator_hint: Optional[str] = None,
     ) -> tuple[NextActionDecision, dict[str, Any]]:
         """Pick ONE next action using LLM (with fresh DOM re-pick if repeating a failed locator); fails loudly if LLM unavailable."""
         avoid_str = (
@@ -247,7 +266,18 @@ class NavigatorAgent:
             if failed_signatures
             else "None"
         )
-        history_str = "\n".join(history_lines[-6:]) if history_lines else "No steps taken yet."
+        history_entries = list(history_lines[-6:])
+        if healed_locator_hint:
+            if healed_locator_hint.startswith("OVERLAY_DISMISS:"):
+                history_entries.append(
+                    "SUPERVISOR OVERLAY RETRY: Dismiss or wait for blocking overlay before interacting."
+                )
+            else:
+                history_entries.append(
+                    f"SUPERVISOR HEALED LOCATOR RETRY: HealingAgent synthesized resilient locator '{healed_locator_hint}'. "
+                    "Prefer this locator/strategy to verify the fix on the live DOM."
+                )
+        history_str = "\n".join(history_entries) if history_entries else "No steps taken yet."
 
         def _make_prompt(dom_txt: str, extra_note: str = "") -> dict[str, Any]:
             return {
@@ -393,6 +423,7 @@ class NavigatorAgent:
         browser_session: Optional[BrowserSession],
         dom_summary: Optional[str] = None,
         persona_hint: str = "",
+        healed_locator_hint: Optional[str] = None,
         max_steps: int = 15,
         stream_id: Optional[str] = None,
         run_id: Optional[str] = None,
@@ -520,6 +551,7 @@ class NavigatorAgent:
                 live_state=live_state,
                 compact_dom=compact_dom,
                 consecutive_failures=consecutive_failures,
+                healed_locator_hint=healed_locator_hint,
             )
 
             if dec.decision == "goal_met":
@@ -688,6 +720,7 @@ class NavigatorAgent:
             browser_session=state.get("browser_session"),
             dom_summary=state.get("dom_summary"),
             persona_hint=state.get("persona_hint", ""),
+            healed_locator_hint=state.get("healed_locator_hint"),
             max_steps=int(state.get("max_steps", 15)),
             stream_id=state.get("stream_id"),
             run_id=state.get("run_id"),
@@ -702,6 +735,7 @@ class NavigatorAgent:
         browser_session: Optional[BrowserSession] = None,
         dom_summary: Optional[str] = None,
         persona_hint: str = "",
+        healed_locator_hint: Optional[str] = None,
         max_steps: int = 15,
         stream_id: Optional[str] = None,
         run_id: Optional[str] = None,
@@ -713,6 +747,7 @@ class NavigatorAgent:
                 "browser_session": browser_session,
                 "dom_summary": dom_summary,
                 "persona_hint": persona_hint,
+                "healed_locator_hint": healed_locator_hint,
                 "max_steps": max_steps,
                 "stream_id": stream_id,
                 "run_id": run_id,
@@ -720,8 +755,19 @@ class NavigatorAgent:
         )
         return res["run_result"]
 
+    @staticmethod
+    def _extract_goal_failures(res: NavigationRunResult) -> list[dict[str, Any]]:
+        if res.overall_status in ("failed", "stuck"):
+            return list(res.failures)
+        fatal: list[dict[str, Any]] = []
+        for f in res.failures:
+            http_st = f.get("http_status")
+            if f.get("blocking_overlay") or str(f.get("current_url", "")).startswith("about:blank") or (http_st and int(http_st) >= 400):
+                fatal.append(f)
+        return fatal
+
     def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """LangGraph parent-graph node: execute ALL planned goals sequentially in ONE shared BrowserSession."""
+        """LangGraph parent-graph node: supports Supervisor single-goal dispatch and legacy multi-goal runs."""
         target_url = state.get("target_url", "https://example.com")
         dom_summary = state.get("dom_summary") or state.get("dom_snapshot")
         use_live_browser = bool(state.get("use_live_browser", False))
@@ -731,6 +777,57 @@ class NavigatorAgent:
         max_steps = int(state.get("max_steps_per_goal", 15))
         injected_session: Optional[BrowserSession] = state.get("browser_session")
 
+        personas_data = (state.get("personas") or {}).get("personas") or []
+        from ..browser.trace_manager import get_stream_manager
+
+        stream_mgr = get_stream_manager() if stream_id else None
+
+        # Supervisor single-goal mode: execute one assigned goal and report back to planner_supervisor
+        current_goal = state.get("current_goal")
+        if current_goal:
+            if isinstance(current_goal, BaseModel):
+                current_goal = current_goal.model_dump()
+            healed_hint = state.get("healed_locator_hint")
+            persona_hint = _format_assigned_persona(state.get("assigned_persona"), personas_data)
+            res = self.execute_goal(
+                target_url=target_url,
+                goal=current_goal,
+                browser_session=injected_session,
+                dom_summary=dom_summary,
+                persona_hint=persona_hint,
+                healed_locator_hint=healed_hint,
+                max_steps=max_steps,
+                stream_id=stream_id,
+                run_id=run_id,
+            )
+            if res.overall_status == "passed" and healed_hint:
+                res = res.model_copy(
+                    update={"completion_reason": f"Verified after Supervisor self-healing retry: {res.completion_reason}"}
+                )
+            res_dict = res.model_dump()
+            goal_failures = self._extract_goal_failures(res)
+
+            existing_nav = list(state.get("navigation_results") or [])
+            replaced = False
+            for idx, entry in enumerate(existing_nav):
+                if isinstance(entry, dict) and entry.get("scenario_id") == res.scenario_id:
+                    existing_nav[idx] = res_dict
+                    replaced = True
+                    break
+            if not replaced:
+                existing_nav.append(res_dict)
+
+            if stream_mgr and stream_id:
+                stream_mgr.update_partial(stream_id, "navigation_results", list(existing_nav))
+
+            return {
+                "navigation_results": existing_nav,
+                "last_goal_result": res_dict,
+                "last_goal_failures": goal_failures,
+                "current_agent": "navigator",
+            }
+
+        # Legacy standalone multi-goal mode
         test_plan = state.get("test_plan") or {}
         if hasattr(test_plan, "model_dump"):
             test_plan = test_plan.model_dump()
@@ -738,14 +835,7 @@ class NavigatorAgent:
             {"goal_id": "GOAL-01", "title": "Primary Navigation Smoke", "objective": "Verify main application view renders."}
         ]
 
-        personas_data = (state.get("personas") or {}).get("personas") or []
-        persona_summary = "; ".join(
-            f"{p.get('name', 'QA')}: {p.get('risk_focus', '')}" for p in personas_data[:3] if isinstance(p, dict)
-        )
-
-        from ..browser.trace_manager import get_stream_manager
-
-        stream_mgr = get_stream_manager() if stream_id else None
+        persona_summary = _format_assigned_persona(None, personas_data)
         results: list[dict[str, Any]] = []
         raw_failures: list[dict[str, Any]] = list(state.get("raw_failures") or [])
 
@@ -795,14 +885,7 @@ class NavigatorAgent:
                     run_id=run_id,
                 )
                 results.append(res.model_dump())
-                if res.overall_status in ("failed", "stuck"):
-                    raw_failures.extend(res.failures)
-                else:
-                    # Still surface any fatal HTTP/nav/overlay errors if logged during the goal
-                    for f in res.failures:
-                        http_st = f.get("http_status")
-                        if f.get("blocking_overlay") or str(f.get("current_url", "")).startswith("about:blank") or (http_st and int(http_st) >= 400):
-                            raw_failures.append(f)
+                raw_failures.extend(self._extract_goal_failures(res))
 
                 if stream_mgr and stream_id:
                     stream_mgr.update_partial(stream_id, "navigation_results", list(results))
