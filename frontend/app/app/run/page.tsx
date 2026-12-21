@@ -5,9 +5,9 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/components/AppProvider';
 import {
   ApiError,
-  createTestRun,
   getAvailableModels,
   listRepositories,
+  startTestRun,
 } from '@/lib/api';
 import { DEFAULT_MODELS } from '@/lib/demo-data';
 import type {
@@ -86,11 +86,13 @@ function LaunchRunContent() {
   const [targetUrl, setTargetUrl] = useState<string>(
     initialUrlParam && initialUrlParam.trim()
       ? initialUrlParam.trim()
-      : 'https://staging.acme.dev/checkout',
+      : dataMode === 'live'
+        ? ''
+        : 'https://staging.acme.dev/checkout',
   );
   const [urlError, setUrlError] = useState<string>('');
   const [selectedRepoId, setSelectedRepoId] = useState<string>(
-    repos[0]?.id ?? 'repo_acme',
+    dataMode === 'live' ? '' : (repos[0]?.id ?? 'repo_acme'),
   );
   const [modelOptions, setModelOptions] = useState<ModelOption[]>(DEFAULT_MODELS);
   const [selectedModelId, setSelectedModelId] = useState<string>(
@@ -116,6 +118,11 @@ function LaunchRunContent() {
       return;
     }
 
+    setSelectedRepoId((prev) => (prev === 'repo_acme' || prev === 'repo_api' ? '' : prev));
+    if (!initialUrlParam) {
+      setTargetUrl((prev) => (prev === 'https://staging.acme.dev/checkout' ? '' : prev));
+    }
+
     let ignore = false;
     Promise.all([getAvailableModels(apiUrl), listRepositories(undefined, apiUrl)])
       .then(([catalog, fetchedRepos]) => {
@@ -132,11 +139,11 @@ function LaunchRunContent() {
           setSelectedModelId(`${models[0].provider}:${models[0].model_name}`);
         }
         setLiveRepos(fetchedRepos);
-        if (fetchedRepos.length > 0) {
-          setSelectedRepoId((prev) =>
-            fetchedRepos.some((r) => r.id === prev) ? prev : fetchedRepos[0].id,
-          );
-        }
+        setSelectedRepoId((prev) =>
+          fetchedRepos.length > 0 && fetchedRepos.some((r) => r.id === prev)
+            ? prev
+            : fetchedRepos[0]?.id ?? '',
+        );
       })
       .catch(() => {
         if (ignore) return;
@@ -147,11 +154,11 @@ function LaunchRunContent() {
     return () => {
       ignore = true;
     };
-  }, [apiUrl, dataMode]);
+  }, [apiUrl, dataMode, initialUrlParam]);
 
   const repoChoices = useMemo<RepoChoice[]>(() => {
-    if (dataMode === 'live' && liveRepos) {
-      return liveRepos.map((r) => ({ id: r.id, label: formatRepoLabel(r) }));
+    if (dataMode === 'live') {
+      return (liveRepos ?? []).map((r) => ({ id: r.id, label: formatRepoLabel(r) }));
     }
     return repos.map((r) => ({
       id: r.id,
@@ -240,6 +247,7 @@ function LaunchRunContent() {
     const streamId = generateStreamId();
     const requestBody: TestRunCreateRequest = {
       project_id: 'proj-staging-demo',
+      repo_id: selectedRepoId || null,
       target_url: cleanUrl,
       objectives,
       persona_count: personaCount,
@@ -247,37 +255,30 @@ function LaunchRunContent() {
       model_name: modelName,
       use_live_browser: useLiveBrowser,
       record_traces: recordTraces,
-      stream_id: recordTraces ? streamId : null,
+      stream_id: streamId,
     };
 
     setSubmitting(true);
     try {
-      const created = await createTestRun(requestBody, apiUrl);
-      addRun({
-        id: created.id,
-        url: created.target_url,
-        status: created.status,
-        personas: created.personas_count,
-        healed: created.healed_count,
-        provider: created.provider ?? provider,
-      });
-      showToast(`Launched swarm run ${created.id}`);
+      const started = await startTestRun(requestBody, apiUrl);
+      showToast('Swarm started — streaming live trace');
       const params = new URLSearchParams({
-        runId: created.id,
-        url: created.target_url,
+        streamId: started.stream_id,
+        url: started.target_url,
       });
-      if (recordTraces) {
-        params.set('streamId', streamId);
-      }
       router.push(`/app/trace?${params.toString()}`);
     } catch (err) {
-      const msg =
-        err instanceof ApiError
-          ? err.detail
-          : err instanceof Error
-            ? err.message
-            : 'Request failed';
-      launchSandboxFallback(cleanUrl, msg);
+      if (err instanceof ApiError && err.status !== 0) {
+        showToast(err.detail);
+      } else {
+        const msg =
+          err instanceof ApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : 'Request failed';
+        launchSandboxFallback(cleanUrl, msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -340,7 +341,7 @@ function LaunchRunContent() {
               className="input"
               autoComplete="off"
               spellCheck={false}
-              placeholder="https://staging.acme.dev/checkout…"
+              placeholder="https://your-app.com"
               aria-invalid={urlError ? 'true' : undefined}
               value={targetUrl}
               onChange={(e) => {

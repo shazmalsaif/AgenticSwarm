@@ -9,7 +9,8 @@ from fastapi import APIRouter, Body, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..agent.persona_agent import PersonaAgent
-from ..agent.planner_agent import PlannerAgent, list_available_models
+from ..agent.planner_agent import PlannerAgent
+from ..services.llm_service import list_available_models
 from ..browser.playwright_runner import PlaywrightRunner
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
@@ -206,7 +207,7 @@ def generate_project_plan(
         dom_summary = captured.get("dom_summary") or captured.get("dom_snapshot")
 
     planner = PlannerAgent(provider=resolved_provider, model_name=resolved_model)
-    plan = planner.create_test_plan(
+    plan_dict = planner.preview_plan(
         target_url=project.target_url,
         dom_summary=dom_summary,
         objectives=opts.objectives,
@@ -216,7 +217,7 @@ def generate_project_plan(
     personas = persona_agent.generate_personas(
         target_url=project.target_url,
         app_context=dom_summary or project.description,
-        test_plan=plan,
+        test_plan=plan_dict,
         count=opts.persona_count,
     )
 
@@ -225,7 +226,7 @@ def generate_project_plan(
         target_url=project.target_url,
         provider=resolved_provider,
         model_name=resolved_model,
-        test_plan=plan.model_dump(),
+        test_plan=plan_dict,
         personas=personas.model_dump(),
         generated_at=datetime.now(timezone.utc),
     )

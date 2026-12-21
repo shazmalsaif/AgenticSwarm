@@ -10,8 +10,11 @@ import React, {
   useState,
 } from 'react';
 import {
+  clearApiCache,
+  getHealth,
   getMe,
   getStoredToken,
+  listFindings,
   login as apiLogin,
   resolveApiBaseUrl,
   setStoredApiUrl,
@@ -40,12 +43,15 @@ import type {
 
 export const THEME_STORAGE_KEY = 'agentswarm-saas-v4-theme';
 export const MOTION_STORAGE_KEY = 'agentswarm-saas-v4-motion';
+export const DATA_MODE_STORAGE_KEY = 'agentswarm-data-mode';
 
 export interface AppContextValue {
   theme: ThemeMode;
   motion: MotionMode;
   apiUrl: string;
   dataMode: DataMode;
+  backendOnline: boolean | null;
+  liveFindingsCount: number | null;
   user: UserResponse | null;
   token: string | null;
   toasts: ToastItem[];
@@ -60,6 +66,7 @@ export interface AppContextValue {
   toggleMotion: () => void;
   setApiUrl: (next: string) => void;
   setDataMode: (next: DataMode) => void;
+  refreshBackendStatus: () => Promise<boolean>;
   showToast: (message: string) => void;
   openCmdk: () => void;
   closeCmdk: () => void;
@@ -109,6 +116,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [motion, setMotionState] = useState<MotionMode>('running');
   const [apiUrl, setApiUrlState] = useState<string>('http://localhost:8000');
   const [dataMode, setDataModeState] = useState<DataMode>('sandbox');
+  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [liveFindingsCount, setLiveFindingsCount] = useState<number | null>(null);
   const [user, setUser] = useState<UserResponse | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -142,9 +151,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const syncLiveFindingsCount = useCallback(async (targetUrl: string) => {
+    try {
+      const list = await listFindings(undefined, targetUrl);
+      setLiveFindingsCount(Array.isArray(list) ? list.length : 0);
+    } catch {
+      // Keep prior count when findings fetch fails
+    }
+  }, []);
+
+  const probeBackend = useCallback(
+    async (targetUrl: string): Promise<boolean> => {
+      try {
+        await getHealth(targetUrl);
+        setBackendOnline(true);
+        return true;
+      } catch {
+        setBackendOnline(false);
+        return false;
+      }
+    },
+    [],
+  );
+
+  const refreshBackendStatus = useCallback(async (): Promise<boolean> => {
+    const ok = await probeBackend(apiUrl);
+    if (ok) {
+      void syncLiveFindingsCount(apiUrl);
+    }
+    return ok;
+  }, [apiUrl, probeBackend, syncLiveFindingsCount]);
+
   useEffect(() => {
     let initialTheme: ThemeMode = 'light';
     let initialMotion: MotionMode = 'running';
+    let savedMode: DataMode | null = null;
     try {
       const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
       if (savedTheme === 'dark' || savedTheme === 'light') {
@@ -158,6 +199,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } else if (document.documentElement.getAttribute('data-motion') === 'paused') {
         initialMotion = 'paused';
       }
+      const rawMode = window.localStorage.getItem(DATA_MODE_STORAGE_KEY);
+      if (rawMode === 'live' || rawMode === 'sandbox') {
+        savedMode = rawMode;
+      }
     } catch {
       // Ignore storage read errors
     }
@@ -166,6 +211,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setMotionState(initialMotion);
     syncThemeToDom(initialTheme);
     syncMotionToDom(initialMotion);
+    if (savedMode) {
+      setDataModeState(savedMode);
+    }
 
     const resolvedUrl = resolveApiBaseUrl();
     setApiUrlState(resolvedUrl);
@@ -181,6 +229,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           // Keep stored token inactive if backend unreachable or expired
         });
     }
+
+    let cancelled = false;
+    void getHealth(resolvedUrl)
+      .then(() => {
+        if (cancelled) return;
+        setBackendOnline(true);
+        if (savedMode !== 'sandbox') {
+          setDataModeState('live');
+        }
+        return listFindings(undefined, resolvedUrl)
+          .then((list) => {
+            if (!cancelled) setLiveFindingsCount(Array.isArray(list) ? list.length : 0);
+          })
+          .catch(() => {});
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBackendOnline(false);
+        if (!savedMode) {
+          setDataModeState('sandbox');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const setTheme = useCallback((next: ThemeMode) => {
@@ -206,15 +280,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const setApiUrl = useCallback((next: string) => {
-    const cleaned = next.trim().replace(/\/+$/, '');
-    setStoredApiUrl(cleaned || null);
-    setApiUrlState(cleaned || resolveApiBaseUrl());
-  }, []);
+  const setApiUrl = useCallback(
+    (next: string) => {
+      const cleaned = next.trim().replace(/\/+$/, '');
+      setStoredApiUrl(cleaned || null);
+      const targetUrl = cleaned || resolveApiBaseUrl();
+      setApiUrlState(targetUrl);
+      clearApiCache();
+      void probeBackend(targetUrl).then((ok) => {
+        if (ok) void syncLiveFindingsCount(targetUrl);
+      });
+    },
+    [probeBackend, syncLiveFindingsCount],
+  );
 
-  const setDataMode = useCallback((next: DataMode) => {
-    setDataModeState(next);
-  }, []);
+  const setDataMode = useCallback(
+    (next: DataMode) => {
+      setDataModeState(next);
+      try {
+        window.localStorage.setItem(DATA_MODE_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors
+      }
+      clearApiCache();
+      if (next === 'live') {
+        void syncLiveFindingsCount(apiUrl);
+      }
+    },
+    [apiUrl, syncLiveFindingsCount],
+  );
 
   const openCmdk = useCallback(() => setCmdkOpen(true), []);
   const closeCmdk = useCallback(() => setCmdkOpen(false), []);
@@ -253,7 +347,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [showToast]);
 
   const addRun = useCallback((run: SandboxRun) => {
-    setRuns((prev) => [run, ...prev]);
+    setRuns((prev) => [run, ...prev.filter((item) => item.id !== run.id)]);
   }, []);
 
   const addObjective = useCallback((objective: string) => {
@@ -296,6 +390,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       motion,
       apiUrl,
       dataMode,
+      backendOnline,
+      liveFindingsCount,
       user,
       token,
       toasts,
@@ -310,6 +406,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toggleMotion,
       setApiUrl,
       setDataMode,
+      refreshBackendStatus,
       showToast,
       openCmdk,
       closeCmdk,
@@ -331,6 +428,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       motion,
       apiUrl,
       dataMode,
+      backendOnline,
+      liveFindingsCount,
       user,
       token,
       toasts,
@@ -345,6 +444,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toggleMotion,
       setApiUrl,
       setDataMode,
+      refreshBackendStatus,
       showToast,
       openCmdk,
       closeCmdk,

@@ -206,12 +206,15 @@ class BrowserSession:
         self.preflight_failure_evidence: Optional[dict[str, Any]] = None
         self.video_url: Optional[str] = None
 
-        # DOM observation cache
+        # DOM observation cache & coverage tracker
         self._cached_dom_hash: Optional[str] = None
         self._cached_state: Optional[dict[str, Any]] = None
         self._cached_llm_summary: Optional[str] = None
         self.cache_hits: int = 0
         self.cache_misses: int = 0
+        self.tested_elements: set[str] = set()
+        self.discovered_elements: dict[str, str] = {}
+        self.visited_urls: list[str] = []
 
     def __enter__(self) -> "BrowserSession":
         return self.start()
@@ -486,7 +489,10 @@ class BrowserSession:
         # Non-goal blocking modal/cookie banner: try dismissing once cleanly
         if hasattr(self.page, "get_by_role"):
             try:
-                close_btn = self.page.get_by_role("button", name=re.compile(r"^(close|dismiss|accept|got it|continue|ok)$", re.I))
+                close_btn = self.page.get_by_role(
+                    "button",
+                    name=re.compile(r"(^|\b)(close|dismiss|accept|got it|continue|ok|cancel|×|✕)(\b|$)", re.I),
+                )
                 if hasattr(close_btn, "count") and close_btn.count() > 0:
                     target = BrowserToolkit.wait_visible_and_enabled(self.page, close_btn, timeout_ms=2500)
                     target.click(timeout=3000)
@@ -496,6 +502,15 @@ class BrowserSession:
                 pass
         state_after = BrowserToolkit.extract_live_page_state(self.page, max_elements=10)
         rem = state_after.get("blocking_overlays") or []
+        if rem and hasattr(self.page, "keyboard"):
+            try:
+                self.page.keyboard.press("Escape")
+                self._wait_for_dom_paint()
+                self.invalidate_dom_cache()
+                state_after = BrowserToolkit.extract_live_page_state(self.page, max_elements=10)
+                rem = state_after.get("blocking_overlays") or []
+            except Exception:
+                pass
         if not rem:
             return None
         return ", ".join(str(o.get("selector") or o.get("tag") or "overlay") for o in rem)
@@ -520,6 +535,27 @@ class BrowserSession:
     def invalidate_dom_cache(self) -> None:
         self._cached_dom_hash = None
 
+    def record_tested_element(self, role: Optional[str], name: Optional[str]) -> None:
+        """Mark an interactive element as exercised during this session."""
+        key = BrowserToolkit.element_coverage_key(role, name)
+        if key and key not in self.tested_elements:
+            self.tested_elements.add(key)
+            self.invalidate_dom_cache()
+
+    def get_coverage_summary(self) -> dict[str, Any]:
+        """Summarize discovered vs tested interactive elements across visited states."""
+        untested = [
+            label
+            for key, label in self.discovered_elements.items()
+            if key not in self.tested_elements
+        ]
+        return {
+            "total_discovered": len(self.discovered_elements),
+            "total_tested": len(self.tested_elements),
+            "untested_samples": untested[:25],
+            "visited_urls": list(self.visited_urls),
+        }
+
     def observe(self, force_refresh: bool = False) -> tuple[dict[str, Any], str, bool]:
         """Return `(live_state, compact_llm_summary, cache_hit)` reusing cached snapshot when DOM is unchanged."""
         if not force_refresh and self._cached_dom_hash and self._cached_state is not None and self._cached_llm_summary is not None:
@@ -528,8 +564,17 @@ class BrowserSession:
                 self.cache_hits += 1
                 return self._cached_state, self._cached_llm_summary, True
 
-        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=45)
-        summary = BrowserToolkit.format_live_state_for_llm(state)
+        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=80)
+        cur_url = str(state.get("url") or "").strip()
+        if cur_url and cur_url not in self.visited_urls:
+            self.visited_urls.append(cur_url)
+        for el in state.get("interactive_elements") or []:
+            role = str(el.get("role") or "button")
+            name = str(el.get("name") or "").strip()
+            key = BrowserToolkit.element_coverage_key(role, name)
+            if key and key not in self.discovered_elements:
+                self.discovered_elements[key] = f"{role}: {name[:60]}"
+        summary = BrowserToolkit.format_live_state_for_llm(state, tested_keys=self.tested_elements)
         self._cached_dom_hash = str(state.get("dom_hash") or "")
         self._cached_state = state
         self._cached_llm_summary = summary
@@ -699,6 +744,8 @@ class BrowserSession:
             except Exception:
                 pass
 
+        pre_cursor = self.collector.mark_step_cursor()
+        pre_hash = BrowserToolkit.compute_page_fingerprint(self.page)
         try:
             action_status, used_selector = BrowserToolkit.execute_playwright_action(
                 page=self.page,
@@ -708,8 +755,82 @@ class BrowserSession:
             if action.action_type in ("click", "fill", "press", "select", "scroll"):
                 self._wait_for_dom_paint()
 
+            if action.name:
+                self.record_tested_element(action.role, action.name)
+            delta = self.collector.get_step_delta(pre_cursor)
+            post_hash = BrowserToolkit.compute_page_fingerprint(self.page)
+            dom_changed = bool(pre_hash and post_hash and pre_hash != post_hash)
+
             elapsed = round((time.perf_counter() - started) * 1000, 2)
             current_url = str(getattr(self.page, "url", "") or live_url)
+            runtime_errors = delta["page_errors"] or delta["server_errors"]
+            if runtime_errors:
+                err_msg = f"Runtime error after {action.description}: {runtime_errors[0]}"
+                self.invalidate_dom_cache()
+                state, _, _ = self.observe(force_refresh=True)
+                shot_b64, target_box = PlaywrightRunner._highlight_and_capture(
+                    page=self.page,
+                    action=action,
+                    used_selector=used_selector or action.selector,
+                    step_number=step_number,
+                    total_steps=max_steps,
+                    scenario_title=goal_title,
+                    target_url=current_url or "about:blank",
+                    status="failed",
+                    dom_snapshot=state.get("dom_excerpt"),
+                    error_message=err_msg,
+                    fallback_box=pre_box,
+                )
+                ev = self.collector.build_failure_evidence(
+                    failure_id=f"{goal_id}-STEP-{step_number}",
+                    scenario_id=goal_id,
+                    scenario_title=goal_title,
+                    step_number=step_number,
+                    current_url=current_url or "about:blank",
+                    error_message=err_msg,
+                    failed_selector=used_selector or action.selector,
+                    http_status=action_status if action_status is not None else self.collector.last_http_status,
+                    dom_excerpt=state.get("dom_excerpt"),
+                    screenshot_b64=shot_b64,
+                    action_description=action.description,
+                    page=self.page,
+                )
+                step_res = NavigationStepResult(
+                    step_number=step_number,
+                    action=action,
+                    status="failed",
+                    duration_ms=elapsed,
+                    current_url=ev.current_url or current_url,
+                    error_message=err_msg,
+                    failed_selector=ev.failed_selector,
+                    http_status=ev.http_status,
+                    console_errors=list(delta["console_errors"] or ev.console_errors),
+                    network_failures=list(delta["network_failures"] or ev.network_failures),
+                    dom_excerpt=ev.dom_excerpt,
+                    screenshot_b64=shot_b64,
+                    target_box=target_box,
+                    blocking_overlay=ev.blocking_overlay,
+                    dom_changed=dom_changed,
+                )
+                PlaywrightRunner.emit_step_telemetry(
+                    self.trace_manager,
+                    trace_id=trace_id,
+                    stream_id=self.stream_id,
+                    scenario_id=goal_id,
+                    scenario_title=goal_title,
+                    action=action,
+                    total_steps=max_steps,
+                    status="failed",
+                    duration_ms=elapsed,
+                    selector=ev.failed_selector,
+                    current_url=ev.current_url or current_url,
+                    error_message=err_msg,
+                    screenshot_b64=shot_b64,
+                    target_box=target_box,
+                    execution_mode="playwright",
+                )
+                return step_res, ev.model_dump()
+
             shot_b64, target_box = PlaywrightRunner._highlight_and_capture(
                 page=self.page,
                 action=action,
@@ -728,10 +849,11 @@ class BrowserSession:
                 duration_ms=elapsed,
                 current_url=current_url,
                 http_status=action_status if action_status is not None else self.collector.last_http_status,
-                console_errors=list(self.collector.console_errors),
-                network_failures=list(self.collector.network_failures),
+                console_errors=list(delta["console_errors"]),
+                network_failures=list(delta["network_failures"]),
                 screenshot_b64=shot_b64,
                 target_box=target_box,
+                dom_changed=dom_changed,
             )
             PlaywrightRunner.emit_step_telemetry(
                 self.trace_manager,

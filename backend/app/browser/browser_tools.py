@@ -372,8 +372,17 @@ class BrowserToolkit:
         except Exception:
             return ""
 
+    @staticmethod
+    def element_coverage_key(role: Optional[str], name: Optional[str]) -> str:
+        """Build a stable coverage key for an interactive element."""
+        clean_name = (name or "").strip().lower()
+        if not clean_name:
+            return ""
+        clean_role = (role or "element").strip().lower()
+        return f"{clean_role}:{clean_name}"
+
     @classmethod
-    def extract_live_page_state(cls, page: Any, max_elements: int = 45) -> dict[str, Any]:
+    def extract_live_page_state(cls, page: Any, max_elements: int = 80) -> dict[str, Any]:
         """Extract compact visible interactive elements, active overlays, headings, and DOM excerpt from a live Page."""
         if page is None:
             return {
@@ -427,7 +436,7 @@ class BrowserToolkit:
                 url: window.location.href || '',
                 title: document.title || '',
                 blocking_overlays: cleanOverlays,
-                interactive_elements: els.slice(0, maxEls || 45),
+                interactive_elements: els.slice(0, maxEls || 80),
                 headings,
                 visible_text: visText,
                 dom_excerpt: domExcerpt.slice(0, 2000),
@@ -454,8 +463,11 @@ class BrowserToolkit:
         }
 
     @staticmethod
-    def format_live_state_for_llm(state: dict[str, Any]) -> str:
-        """Render a compact, prompt-friendly view containing ONLY visible interactive elements and text."""
+    def format_live_state_for_llm(
+        state: dict[str, Any],
+        tested_keys: Optional[set[str]] = None,
+    ) -> str:
+        """Render a compact, prompt-friendly view containing visible interactive elements and coverage tags."""
         url = str(state.get("url") or "")
         title = str(state.get("title") or "")
         overlays = state.get("blocking_overlays") or []
@@ -472,14 +484,27 @@ class BrowserToolkit:
         if headings:
             lines.append("Visible Headings: " + " | ".join(str(h) for h in headings[:10]))
 
-        lines.append(f"Visible Interactive Elements ({len(elements)}):")
-        for idx, el in enumerate(elements[:40], start=1):
+        shown = elements[:70]
+        if tested_keys is not None:
+            tested_count = sum(
+                1
+                for el in shown
+                if (k := BrowserToolkit.element_coverage_key(el.get("role"), el.get("name"))) and k in tested_keys
+            )
+            lines.append(f"Coverage: {tested_count}/{len(shown)} visible interactive elements tested")
+
+        lines.append(f"Visible Interactive Elements ({len(shown)}):")
+        for idx, el in enumerate(shown, start=1):
             role = el.get("role") or "button"
             name = el.get("name") or ""
             label = el.get("label") or ""
             placeholder = el.get("placeholder") or ""
             testid = el.get("testid") or ""
             flags: list[str] = []
+            if tested_keys is not None:
+                cov_key = BrowserToolkit.element_coverage_key(role, name)
+                if cov_key:
+                    flags.append("TESTED" if cov_key in tested_keys else "UNTESTED")
             if el.get("in_viewport"):
                 flags.append("visible")
             if el.get("disabled"):

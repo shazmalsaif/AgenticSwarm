@@ -2,18 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent, build_swarm_graph
-from ..agent.planner_agent import list_available_models
+from ..services.llm_service import list_available_models
 from ..browser.playwright_runner import (
     BrowserSession,
     PlaywrightRunConfig,
@@ -25,6 +26,7 @@ from .findings import record_finding_from_run
 from .projects import _PROJECTS
 
 router = APIRouter(prefix="/api/test-runs", tags=["Test Runs"])
+logger = logging.getLogger(__name__)
 
 TestRunStatus = Literal["passed", "healed", "failed"]
 
@@ -33,16 +35,18 @@ class TestRunCreateRequest(BaseModel):
     """Payload to launch an end-to-end LangGraph multi-agent test run."""
 
     project_id: Optional[str] = Field("proj-staging-demo", description="Target project ID")
+    repo_id: Optional[str] = Field(None, description="Optional connected repository ID for Hybrid Code RAG")
     target_url: Optional[str] = Field(None, description="Override URL; defaults to project target_url when omitted")
     dom_summary: Optional[str] = Field(None, description="Optional DOM or route summary for planning")
     dom_snapshot: Optional[str] = Field(None, description="Optional HTML snapshot for navigation and ARIA healing")
     objectives: list[str] = Field(default_factory=list, description="Explicit QA objectives")
     persona_count: int = Field(3, ge=1, le=8, description="Number of synthetic QA personas")
+    max_turns: int = Field(15, ge=1, le=30, description="Max ReAct Supervisor reasoning turns")
     raw_failures: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Optional captured runtime failures to triage and heal during this run",
     )
-    provider: Optional[str] = Field(None, description="Optional LangChain provider override (google_genai, openai, openrouter, deterministic)")
+    provider: Optional[str] = Field(None, description="Optional LangChain provider override (bedrock, google_genai, openai, openrouter, deterministic)")
     model_name: Optional[str] = Field(None, description="Optional LangChain model override")
     use_live_browser: bool = Field(True, description="Fetch live site DOM and run Playwright browser")
     record_traces: bool = Field(True, description="Record execution traces and visual step frames")
@@ -87,6 +91,16 @@ class TestRunResponse(BaseModel):
     healing_report: Optional[dict[str, Any]] = None
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class TestRunStartResponse(BaseModel):
+    """Immediate response returned when a swarm run is queued asynchronously."""
+
+    stream_id: str
+    status: Literal["running"] = "running"
+    target_url: str
+    provider: str
+    model_name: str
 
 
 _STORE_LOCK = Lock()
@@ -154,8 +168,10 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
     swarm = build_swarm_graph(provider=resolved_provider, model_name=resolved_model)
     initial_state: dict[str, Any] = {
         "target_url": resolved_url,
+        "repo_id": payload.repo_id,
         "objectives": list(payload.objectives),
         "persona_count": payload.persona_count,
+        "max_turns": payload.max_turns,
         "use_live_browser": payload.use_live_browser,
         "record_traces": payload.record_traces,
         "max_heal_retries_per_goal": 1,
@@ -209,7 +225,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
 
         initial_state["dom_summary"] = dom_summary or dom_snapshot
         initial_state["dom_snapshot"] = dom_snapshot or dom_summary
-        final_state = swarm.invoke(initial_state, config={"recursion_limit": 80})
+        final_state = swarm.invoke(initial_state, config={"recursion_limit": 120})
     except Exception:
         if payload.stream_id:
             stream_mgr.complete_stream(
@@ -246,6 +262,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         recorded = record_finding_from_run(
             failure,
             project_id=payload.project_id,
+            repo_id=payload.repo_id,
             test_run_id=run_id,
             diagnosis=diag,
             healing_patch=patch,
@@ -272,12 +289,16 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
             video_urls.append(str(ta["video_url"]))
 
     if payload.stream_id:
+        cov_msg = ""
+        if session is not None:
+            cov = session.get_coverage_summary()
+            cov_msg = f" • Coverage {cov['total_tested']}/{cov['total_discovered']} controls"
         stream_mgr.complete_stream(
             payload.stream_id,
             run_id=run_id,
             status="completed",
             video_urls=video_urls,
-            message=f"Completed run {run_id} ({run_status.upper()})",
+            message=f"Completed run {run_id} ({run_status.upper()}){cov_msg}",
         )
 
     config_snapshot = payload.model_dump()
@@ -341,6 +362,13 @@ def get_live_stream_state(stream_id: str) -> dict[str, Any]:
     return state
 
 
+def _run_swarm_background(payload: TestRunCreateRequest) -> None:
+    try:
+        _execute_swarm_run(payload)
+    except Exception as exc:
+        logger.exception("[TestRuns] Background swarm run failed: %s", exc)
+
+
 @router.get("/stream/{stream_id}", summary="Stream Live Browser Screenshots (SSE)")
 async def stream_test_run(stream_id: str):
     """Server-Sent Events endpoint streaming live agent stages and browser step screenshots."""
@@ -349,7 +377,7 @@ async def stream_test_run(stream_id: str):
         stream_mgr = get_stream_manager()
         cursor = 0
         idle_ticks = 0
-        while idle_ticks < 240:  # up to ~60s at 0.25s poll
+        while idle_ticks < 720:  # up to ~180s at 0.25s poll
             events, st_status = stream_mgr.get_events_since(stream_id, cursor)
             if events:
                 idle_ticks = 0
@@ -400,6 +428,27 @@ def list_test_runs(
     if run_status:
         items = [r for r in items if r.status == run_status]
     return sorted(items, key=lambda r: r.created_at, reverse=True)
+
+
+@router.post("/start", response_model=TestRunStartResponse, status_code=status.HTTP_202_ACCEPTED, summary="Start AgentSwarm Run Asynchronously")
+def start_test_run(payload: TestRunCreateRequest, background_tasks: BackgroundTasks) -> TestRunStartResponse:
+    """Queue a LangGraph multi-agent swarm run in the background and return its SSE stream_id."""
+    resolved_url = _resolve_target_url(payload.project_id, payload.target_url)
+    resolved_provider, resolved_model = _resolve_model_choice(payload.provider, payload.model_name)
+    stream_id = payload.stream_id or f"stream_{uuid4().hex[:12]}"
+    get_stream_manager().init_stream(
+        stream_id,
+        target_url=resolved_url,
+        provider=resolved_provider,
+        model_name=resolved_model,
+    )
+    background_tasks.add_task(_run_swarm_background, payload.model_copy(update={"stream_id": stream_id}))
+    return TestRunStartResponse(
+        stream_id=stream_id,
+        target_url=resolved_url,
+        provider=resolved_provider,
+        model_name=resolved_model,
+    )
 
 
 @router.post("", response_model=TestRunResponse, status_code=status.HTTP_201_CREATED, summary="Execute AgentSwarm Run")

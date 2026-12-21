@@ -3,43 +3,39 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from typing import Any, Literal, Optional, TypedDict
 
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from ..browser.browser_tools import BrowserToolkit
-from ..browser.playwright_runner import BrowserSession, PlaywrightRunConfig, PlaywrightRunner, _has_playwright_chromium
-from .planner_agent import invoke_with_model_fallback, resolve_chat_model
+from ..browser.playwright_runner import BrowserSession, PlaywrightRunner
 
 logger = logging.getLogger(__name__)
 
 
-class NextActionDecision(BaseModel):
-    """Single step decision returned by NavigatorAgent during the observe-decide-act loop."""
-
-    thought: str = Field("", description="Concise reasoning from current live DOM and recent steps")
-    decision: Literal["act", "goal_met", "goal_failed"] = "act"
-    action_type: Literal[
-        "click",
-        "fill",
-        "press",
-        "scroll",
-        "select",
-        "wait_for_visible",
-        "assert_visible",
-        "assert_url",
-        "none",
-    ] = "click"
-    locator_strategy: Optional[Literal["role", "label", "text", "placeholder", "testid"]] = None
-    role: Optional[str] = None
-    name: Optional[str] = None
-    value: Optional[str] = None
-    description: str = ""
-    completion_reason: str = ""
+def _parse_healed_locator_hint(hint: str) -> tuple[str, Optional[str], str]:
+    """Parse Playwright-style locator strings (getByRole/getByText/getByLabel/getByTestId)."""
+    raw = (hint or "").strip()
+    m_role = re.search(
+        r"""getByRole\(\s*['"]([^'"]+)['"](?:\s*,\s*\{\s*name\s*:\s*['"]([^'"]+)['"])?""",
+        raw,
+    )
+    if m_role:
+        return "role", m_role.group(1).strip(), (m_role.group(2) or "").strip()
+    m_label = re.search(r"""getByLabel\(\s*['"]([^'"]+)['"]""", raw)
+    if m_label:
+        return "label", None, m_label.group(1).strip()
+    m_text = re.search(r"""getByText\(\s*['"]([^'"]+)['"]""", raw)
+    if m_text:
+        return "text", None, m_text.group(1).strip()
+    m_placeholder = re.search(r"""getByPlaceholder\(\s*['"]([^'"]+)['"]""", raw)
+    if m_placeholder:
+        return "placeholder", None, m_placeholder.group(1).strip()
+    m_testid = re.search(r"""getByTestId\(\s*['"]([^'"]+)['"]""", raw)
+    if m_testid:
+        return "testid", None, m_testid.group(1).strip()
+    return "text", None, raw
 
 
 class BrowserAction(BaseModel):
@@ -84,6 +80,7 @@ class NavigationStepResult(BaseModel):
     blocking_overlay: Optional[str] = None
     screenshot_b64: Optional[str] = None
     target_box: Optional[dict[str, Any]] = None
+    dom_changed: Optional[bool] = None
 
 
 class NavigationRunResult(BaseModel):
@@ -135,64 +132,20 @@ def _format_assigned_persona(persona: Optional[dict[str, Any]], fallback_persona
 
 class NavigatorAgent:
     """
-    Autonomous step-by-step browser QA agent powered by LangChain & LangGraph.
+    Pure Playwright browser execution worker driven by PlannerSupervisor.
 
-    Per goal:
-    1. Ensure no blocking overlay intercepts clicks.
-    2. Observe live visible DOM/accessibility tree (cached when DOM hash unchanged).
-    3. Pick ONE next action via getByRole/getByLabel/getByText (no :has-text CSS).
-    4. Execute on the shared BrowserSession page, capture screenshot & re-observe.
-    5. Stop on goal_met ('passed'), 3 consecutive failures ('stuck'), or max_steps.
+    Executes the supervisor's 1-4 concrete accessible actions per turn with 0 LLM calls,
+    enforces overlay guards, stops immediately on the first failure or runtime error,
+    and returns fresh telemetry + screenshots back to PlannerSupervisor.
     """
-
-    SYSTEM_PROMPT = (
-        "You are an autonomous Playwright QA Navigator Agent operating inside a live browser page.\n"
-        "You receive ONE high-level testing goal, the recent step history, and the CURRENT visible "
-        "interactive elements (role, name, label, placeholder, state) from the live DOM.\n\n"
-        "Rules:\n"
-        "1. Pick ONLY ONE next action per turn using decision='act', or set decision='goal_met' if history "
-        "shows the goal's success criteria are satisfied, or decision='goal_failed' if impossible.\n"
-        "2. ALWAYS target elements using accessible locator_strategy ('role', 'label', 'text', 'placeholder', 'testid') "
-        "plus exact 'role' and 'name' copied verbatim from Visible Interactive Elements. NEVER output ':has-text' or CSS selectors.\n"
-        "3. NEVER repeat an action/locator listed under Failed Locators To Avoid; pick an alternative visible element or scroll.\n"
-        "4. Use synthetic QA test data for fill actions (e.g., qa.synthetic@agentswarm.dev for email, Alex QA for name)."
-    )
 
     def __init__(
         self,
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
         provider: Optional[str] = None,
-        llm: Optional[BaseChatModel] = None,
+        llm: Optional[Any] = None,
     ) -> None:
-        self._api_key = api_key
-        self._model_name = model_name
-        self._provider = provider
-        self._custom_llm_injected = llm is not None
-        self._llm: Optional[BaseChatModel] = llm or resolve_chat_model(
-            model_name=model_name,
-            provider=provider,
-            api_key=api_key,
-            temperature=0.1,
-        )
-        self._prompt = ChatPromptTemplate.from_messages(
-            [
-                ("system", self.SYSTEM_PROMPT),
-                (
-                    "human",
-                    "Goal [{goal_id}]: {goal_title}\n"
-                    "Objective: {goal_objective}\n"
-                    "Success Criteria: {success_criteria}\n"
-                    "Persona Hint: {persona_hint}\n"
-                    "Step: {step_number}/{max_steps}\n\n"
-                    "Recent Step History:\n{history}\n\n"
-                    "Failed Locators To Avoid (DO NOT REPEAT):\n{avoid_list}\n\n"
-                    "Live Visible Page State:\n{live_state}\n\n"
-                    "Choose ONE next action or mark goal_met / goal_failed.",
-                ),
-            ]
-        )
-        self._chain = (self._prompt | self._llm.with_structured_output(NextActionDecision)) if self._llm else None
         self._graph = self.build_navigator_graph()
 
     def build_navigator_graph(self):
@@ -201,144 +154,6 @@ class NavigatorAgent:
         builder.add_edge(START, "execute_goal_loop")
         builder.add_edge("execute_goal_loop", END)
         return builder.compile()
-
-    @staticmethod
-    def _decision_signature(dec: NextActionDecision) -> tuple[str, str, str, str]:
-        return (
-            dec.action_type,
-            (dec.locator_strategy or "").lower(),
-            (dec.role or "").lower(),
-            (dec.name or "").strip().lower(),
-        )
-
-    @staticmethod
-    def _sanitize_decision(dec: NextActionDecision) -> NextActionDecision:
-        clean_name = (dec.name or "").strip()
-        role = dec.role
-        strat = dec.locator_strategy
-        if clean_name and ":has-text(" in clean_name:
-            m = re.match(r"^(?:([a-zA-Z0-9_-]+):has-text|:has-text)\(\s*['\"]([^'\"]+)['\"]\s*\)$", clean_name)
-            if m:
-                clean_name = m.group(2).strip()
-                if m.group(1) in ("button", "a") and not role:
-                    role = "link" if m.group(1) == "a" else "button"
-                strat = "role" if role else "text"
-        return dec.model_copy(update={"name": clean_name or None, "role": role, "locator_strategy": strat})
-
-    def _invoke_llm_step(self, prompt_input: dict[str, Any]) -> NextActionDecision:
-        res, _ = invoke_with_model_fallback(
-            self._prompt,
-            NextActionDecision,
-            prompt_input,
-            primary_chain=self._chain,
-            provider=self._provider,
-            model_name=self._model_name,
-            api_key=self._api_key,
-            temperature=0.1,
-            allow_fallback=not self._custom_llm_injected,
-        )
-        if not isinstance(res, NextActionDecision):
-            res = NextActionDecision.model_validate(res)
-        return self._sanitize_decision(res)
-
-    def _decide_next_action(
-        self,
-        *,
-        browser_session: BrowserSession,
-        goal_id: str,
-        goal_title: str,
-        goal_objective: str,
-        success_criteria: str,
-        persona_hint: str,
-        step_num: int,
-        max_steps: int,
-        history_lines: list[str],
-        failed_signatures: set[tuple[str, str, str, str]],
-        attempted_signatures: set[tuple[str, str, str, str]],
-        live_state: dict[str, Any],
-        compact_dom: str,
-        consecutive_failures: int,
-        healed_locator_hint: Optional[str] = None,
-    ) -> tuple[NextActionDecision, dict[str, Any]]:
-        """Pick ONE next action using LLM (with fresh DOM re-pick if repeating a failed locator); fails loudly if LLM unavailable."""
-        avoid_str = (
-            "\n".join(f"- {a} ({s}: role={r}, name={n!r})" for a, s, r, n in sorted(failed_signatures))
-            if failed_signatures
-            else "None"
-        )
-        history_entries = list(history_lines[-6:])
-        if healed_locator_hint:
-            if healed_locator_hint.startswith("OVERLAY_DISMISS:"):
-                history_entries.append(
-                    "SUPERVISOR OVERLAY RETRY: Dismiss or wait for blocking overlay before interacting."
-                )
-            else:
-                history_entries.append(
-                    f"SUPERVISOR HEALED LOCATOR RETRY: HealingAgent synthesized resilient locator '{healed_locator_hint}'. "
-                    "Prefer this locator/strategy to verify the fix on the live DOM."
-                )
-        history_str = "\n".join(history_entries) if history_entries else "No steps taken yet."
-
-        def _make_prompt(dom_txt: str, extra_note: str = "") -> dict[str, Any]:
-            return {
-                "goal_id": goal_id,
-                "goal_title": goal_title,
-                "goal_objective": goal_objective,
-                "success_criteria": success_criteria or "Goal actions succeed cleanly.",
-                "persona_hint": persona_hint or "Methodical QA Explorer",
-                "step_number": step_num,
-                "max_steps": max_steps,
-                "history": history_str + (f"\nIMPORTANT: {extra_note}" if extra_note else ""),
-                "avoid_list": avoid_str,
-                "live_state": dom_txt,
-            }
-
-        if not self._chain:
-            return (
-                NextActionDecision(
-                    thought="No LLM configured",
-                    decision="goal_failed",
-                    action_type="none",
-                    completion_reason="No active LLM configured for autonomous browser decisions.",
-                ),
-                live_state,
-            )
-
-        try:
-            dec = self._invoke_llm_step(_make_prompt(compact_dom))
-            if dec.decision == "act":
-                sig = self._decision_signature(dec)
-                if sig in failed_signatures:
-                    live_state, fresh_dom, _ = browser_session.observe(force_refresh=True)
-                    dec2 = self._invoke_llm_step(
-                        _make_prompt(
-                            fresh_dom,
-                            f"Your previous choice '{dec.name}' failed earlier. Re-pick a DIFFERENT visible element from the refreshed DOM.",
-                        )
-                    )
-                    if dec2.decision != "act" or self._decision_signature(dec2) not in failed_signatures:
-                        return dec2, live_state
-                    return (
-                        NextActionDecision(
-                            thought="Repeated failed locator",
-                            decision="goal_failed",
-                            action_type="none",
-                            completion_reason=f"LLM repeatedly selected failed locator '{dec.name}' after DOM refresh.",
-                        ),
-                        live_state,
-                    )
-            return dec, live_state
-        except Exception as exc:
-            logger.error("[NavigatorAgent] LLM step decision failed across retries/models: %s", exc)
-            return (
-                NextActionDecision(
-                    thought="LLM call failed",
-                    decision="goal_failed",
-                    action_type="none",
-                    completion_reason=f"LLM action decision failed: {str(exc)[:180]}",
-                ),
-                live_state,
-            )
 
     def _execute_simulated_goal(
         self,
@@ -429,9 +244,8 @@ class NavigatorAgent:
         run_id: Optional[str] = None,
     ) -> NavigationRunResult:
         goal_id = str(goal.get("goal_id") or goal.get("scenario_id") or "GOAL-01")
-        goal_title = str(goal.get("title") or "Autonomous QA Goal")
+        goal_title = str(goal.get("title") or "Dispatched Task")
         goal_objective = str(goal.get("objective") or goal.get("description") or goal_title)
-        success_criteria = str(goal.get("success_criteria") or goal.get("expected_result") or "")
         goal_text = f"{goal_title} {goal_objective}"
 
         if browser_session is None:
@@ -462,242 +276,153 @@ class NavigatorAgent:
 
         step_results: list[NavigationStepResult] = []
         failures: list[dict[str, Any]] = []
-        history_lines: list[str] = []
-        failed_signatures: set[tuple[str, str, str, str]] = set()
-        attempted_signatures: set[tuple[str, str, str, str]] = set()
-        consecutive_failures = 0
         force_refresh = False
-        final_status: Literal["passed", "failed", "stuck"] = "failed"
-        completion_reason = ""
+        final_status: Literal["passed", "failed", "stuck"] = "passed"
+        completion_reason = "No actions dispatched."
 
-        for step_num in range(1, max_steps + 1):
-            # 1. Pre-action overlay guard
-            blocker = browser_session.ensure_no_blocking_overlay(goal_text=goal_text)
-            live_state, compact_dom, cache_hit = browser_session.observe(force_refresh=force_refresh)
-            force_refresh = False
-            live_url = str(live_state.get("url") or getattr(browser_session.page, "url", "") or "")
+        planned_steps = [
+            s.model_dump() if hasattr(s, "model_dump") else dict(s)
+            for s in (goal.get("steps") or [])
+            if isinstance(s, (dict, BaseModel))
+        ]
+        if planned_steps:
+            total_planned = len(planned_steps)
+            parsed_heal: Optional[tuple[str, Optional[str], str]] = None
+            heal_hint_used = False
+            if healed_locator_hint and not healed_locator_hint.startswith("OVERLAY_DISMISS:"):
+                parsed_heal = _parse_healed_locator_hint(healed_locator_hint)
+            completion_reason = f"Executed all {total_planned} dispatched step(s) cleanly."
 
-            # Fail loudly if page landed on about:blank or #intro-overlay blocked interaction
-            if not live_url or live_url.startswith("about:blank") or blocker == "#intro-overlay":
-                err_msg = (
-                    f"Page is at '{live_url or 'about:blank'}' (navigation missing)."
-                    if (not live_url or live_url.startswith("about:blank"))
-                    else f"Blocking overlay '{blocker}' prevented action on {goal_id}."
-                )
-                act = BrowserAction(
-                    step_number=step_num,
-                    action_type="assert_visible",
-                    selector=blocker or "body",
-                    description=f"Pre-step check for {goal_id}",
-                )
-                shot_b64, _ = PlaywrightRunner._highlight_and_capture(
-                    page=browser_session.page,
-                    action=act,
-                    used_selector=blocker or "body",
-                    step_number=step_num,
-                    total_steps=max_steps,
-                    scenario_title=goal_title,
-                    target_url=live_url or "about:blank",
-                    status="failed",
-                    dom_snapshot=live_state.get("dom_excerpt"),
-                    error_message=err_msg,
-                )
-                ev = browser_session.collector.build_failure_evidence(
-                    failure_id=f"{goal_id}-STEP-{step_num}",
-                    scenario_id=goal_id,
-                    scenario_title=goal_title,
-                    step_number=step_num,
-                    current_url=live_url or "about:blank",
-                    error_message=err_msg,
-                    failed_selector=blocker or "body",
-                    blocking_overlay=blocker,
-                    dom_excerpt=live_state.get("dom_excerpt"),
-                    screenshot_b64=shot_b64,
-                    action_description=act.description,
-                    page=browser_session.page,
-                )
-                step_results.append(
-                    NavigationStepResult(
-                        step_number=step_num,
+            for idx, p_step in enumerate(planned_steps, start=1):
+                blocker = browser_session.ensure_no_blocking_overlay(goal_text=goal_text)
+                live_state, compact_dom, _ = browser_session.observe(force_refresh=force_refresh)
+                force_refresh = False
+                live_url = str(live_state.get("url") or getattr(browser_session.page, "url", "") or "")
+
+                if not live_url or live_url.startswith("about:blank") or blocker == "#intro-overlay":
+                    err_msg = (
+                        f"Page is at '{live_url or 'about:blank'}' (navigation missing)."
+                        if (not live_url or live_url.startswith("about:blank"))
+                        else f"Blocking overlay '{blocker}' prevented action on {goal_id}."
+                    )
+                    act = BrowserAction(
+                        step_number=idx,
+                        action_type="assert_visible",
+                        selector=blocker or "body",
+                        description=f"Pre-step check for {goal_id}",
+                    )
+                    shot_b64, _ = PlaywrightRunner._highlight_and_capture(
+                        page=browser_session.page,
                         action=act,
-                        thought="Aborted step due to missing navigation or blocking overlay",
+                        used_selector=blocker or "body",
+                        step_number=idx,
+                        total_steps=total_planned,
+                        scenario_title=goal_title,
+                        target_url=live_url or "about:blank",
                         status="failed",
-                        current_url=ev.current_url or "about:blank",
+                        dom_snapshot=live_state.get("dom_excerpt"),
                         error_message=err_msg,
-                        failed_selector=ev.failed_selector,
-                        dom_excerpt=ev.dom_excerpt,
+                    )
+                    ev = browser_session.collector.build_failure_evidence(
+                        failure_id=f"{goal_id}-STEP-{idx}",
+                        scenario_id=goal_id,
+                        scenario_title=goal_title,
+                        step_number=idx,
+                        current_url=live_url or "about:blank",
+                        error_message=err_msg,
+                        failed_selector=blocker or "body",
                         blocking_overlay=blocker,
+                        dom_excerpt=live_state.get("dom_excerpt"),
                         screenshot_b64=shot_b64,
+                        action_description=act.description,
+                        page=browser_session.page,
                     )
-                )
-                failures.append(ev.model_dump())
-                final_status = "failed"
-                completion_reason = err_msg
-                break
-
-            # 2. Pick ONE next action (using cached DOM when unchanged)
-            dec, live_state = self._decide_next_action(
-                browser_session=browser_session,
-                goal_id=goal_id,
-                goal_title=goal_title,
-                goal_objective=goal_objective,
-                success_criteria=success_criteria,
-                persona_hint=persona_hint,
-                step_num=step_num,
-                max_steps=max_steps,
-                history_lines=history_lines,
-                failed_signatures=failed_signatures,
-                attempted_signatures=attempted_signatures,
-                live_state=live_state,
-                compact_dom=compact_dom,
-                consecutive_failures=consecutive_failures,
-                healed_locator_hint=healed_locator_hint,
-            )
-
-            if dec.decision == "goal_met":
-                final_status = "passed"
-                completion_reason = dec.completion_reason or f"Goal '{goal_title}' verified cleanly."
-                if stream_mgr and stream_id:
-                    stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} PASSED ({len(step_results)} step(s)): {completion_reason}", status="success")
-                break
-
-            if dec.decision == "goal_failed":
-                err_msg = dec.completion_reason or f"Goal '{goal_title}' could not be satisfied on live page."
-                act = BrowserAction(
-                    step_number=step_num,
-                    action_type="assert_visible",
-                    selector=BrowserToolkit.format_accessible_locator(dec.locator_strategy, dec.role, dec.name),
-                    description=dec.description or err_msg,
-                )
-                shot_b64, _ = PlaywrightRunner._highlight_and_capture(
-                    page=browser_session.page,
-                    action=act,
-                    used_selector=act.selector,
-                    step_number=step_num,
-                    total_steps=max_steps,
-                    scenario_title=goal_title,
-                    target_url=live_url,
-                    status="failed",
-                    dom_snapshot=live_state.get("dom_excerpt"),
-                    error_message=err_msg,
-                )
-                ev = browser_session.collector.build_failure_evidence(
-                    failure_id=f"{goal_id}-STEP-{step_num}",
-                    scenario_id=goal_id,
-                    scenario_title=goal_title,
-                    step_number=step_num,
-                    current_url=live_url,
-                    error_message=err_msg,
-                    failed_selector=act.selector,
-                    dom_excerpt=live_state.get("dom_excerpt"),
-                    screenshot_b64=shot_b64,
-                    action_description=err_msg,
-                    page=browser_session.page,
-                )
-                step_results.append(
-                    NavigationStepResult(
-                        step_number=step_num,
-                        action=act,
-                        thought=dec.thought,
-                        status="failed",
-                        current_url=live_url,
-                        error_message=err_msg,
-                        failed_selector=act.selector,
-                        dom_excerpt=ev.dom_excerpt,
-                        blocking_overlay=ev.blocking_overlay,
-                        screenshot_b64=shot_b64,
+                    step_results.append(
+                        NavigationStepResult(
+                            step_number=idx,
+                            action=act,
+                            thought="Aborted planned step due to missing navigation or blocking overlay",
+                            status="failed",
+                            current_url=ev.current_url or "about:blank",
+                            error_message=err_msg,
+                            failed_selector=ev.failed_selector,
+                            dom_excerpt=ev.dom_excerpt,
+                            blocking_overlay=blocker,
+                            screenshot_b64=shot_b64,
+                        )
                     )
+                    failures.append(ev.model_dump())
+                    final_status = "failed"
+                    completion_reason = err_msg
+                    break
+
+                raw_act = str(p_step.get("action") or "click").strip().lower()
+                exec_type = "wait_for_visible" if raw_act == "wait" else raw_act
+                if exec_type not in (
+                    "goto", "click", "fill", "press", "scroll",
+                    "select", "wait_for_visible", "assert_visible", "assert_url",
+                ):
+                    exec_type = "click"
+                loc_strat = str(p_step.get("locator_strategy") or "role").strip().lower()
+                role_val = p_step.get("role")
+                target_name = p_step.get("target_hint") or p_step.get("name")
+                input_val = p_step.get("input_value") or p_step.get("value")
+                desc_val = str(p_step.get("description") or "").strip()
+
+                if parsed_heal and not heal_hint_used and exec_type not in ("press", "scroll", "wait_for_visible"):
+                    h_strat, h_role, h_name = parsed_heal
+                    if h_name and (not target_name or h_name.lower() == str(target_name).lower() or idx == total_planned):
+                        loc_strat, role_val, target_name = h_strat, h_role, h_name
+                        heal_hint_used = True
+
+                acc_selector = BrowserToolkit.format_accessible_locator(loc_strat, role_val, target_name)
+                if not desc_val:
+                    desc_val = f"{exec_type} {acc_selector or input_val or ''}".strip()
+
+                action = BrowserAction(
+                    step_number=idx,
+                    action_type=exec_type,  # type: ignore[arg-type]
+                    locator_strategy=loc_strat,
+                    role=role_val,
+                    name=str(target_name) if target_name is not None else None,
+                    selector=acc_selector,
+                    value=str(input_val) if input_val is not None else None,
+                    description=desc_val,
+                    timeout_ms=9000,
                 )
-                failures.append(ev.model_dump())
-                final_status = "failed"
-                completion_reason = err_msg
                 if stream_mgr and stream_id:
-                    stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} FAILED: {err_msg}", status="error")
-                break
+                    stream_mgr.push_log(
+                        stream_id,
+                        "Navigator Agent",
+                        f"[Planner Plan] Step {idx}/{total_planned}: {action.description}",
+                        status="info",
+                    )
 
-            # 3. Execute single accessible action on shared page
-            sig = self._decision_signature(dec)
-            exec_type = "assert_visible" if dec.action_type == "none" else dec.action_type
-            acc_selector = BrowserToolkit.format_accessible_locator(dec.locator_strategy, dec.role, dec.name)
-            action = BrowserAction(
-                step_number=step_num,
-                action_type=exec_type,  # type: ignore[arg-type]
-                locator_strategy=dec.locator_strategy,
-                role=dec.role,
-                name=dec.name,
-                selector=acc_selector,
-                value=dec.value,
-                description=dec.description or f"{exec_type} {acc_selector}",
-                timeout_ms=9000,
-            )
-            step_res, fail_dict = browser_session.execute_single_action(
-                goal_id=goal_id,
-                goal_title=goal_title,
-                action=action,
-                step_number=step_num,
-                max_steps=max_steps,
-                goal_text=goal_text,
-                trace_id=trace.trace_id,
-            )
-            step_res.thought = dec.thought
-            step_results.append(step_res)
+                step_res, fail_dict = browser_session.execute_single_action(
+                    goal_id=goal_id,
+                    goal_title=goal_title,
+                    action=action,
+                    step_number=idx,
+                    max_steps=total_planned,
+                    goal_text=goal_text,
+                    trace_id=trace.trace_id,
+                )
+                step_res.thought = f"Executing PlannerAgent step {idx}/{total_planned}"
+                step_results.append(step_res)
 
-            if step_res.status == "passed":
-                consecutive_failures = 0
-                attempted_signatures.add(sig)
-                history_lines.append(f"Step {step_num} PASSED: {action.description} (cache={'hit' if cache_hit else 'miss'})")
-            else:
-                consecutive_failures += 1
-                failed_signatures.add(sig)
-                force_refresh = True  # Must inspect fresh DOM before next decision
+                if step_res.status == "passed":
+                    continue
+
                 if fail_dict:
                     failures.append(fail_dict)
-                history_lines.append(f"Step {step_num} FAILED: {action.description} -> {(step_res.error_message or '')[:100]}")
+                final_status = "failed"
+                completion_reason = step_res.error_message or f"Step {idx}/{total_planned} failed on {goal_id}."
+                if stream_mgr and stream_id:
+                    stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} FAILED: {completion_reason}", status="error")
+                break
 
-                if consecutive_failures >= 3:
-                    final_status = "stuck"
-                    completion_reason = f"Marked STUCK after 3 consecutive failures on {goal_id} (last: {(step_res.error_message or '')[:120]})"
-                    if stream_mgr and stream_id:
-                        stream_mgr.push_log(stream_id, "Navigator Agent", completion_reason, status="warning")
-                    break
-        else:
-            # Loop ran to max_steps without explicit goal_met/goal_failed
-            final_status = "stuck" if failures else "failed"
-            completion_reason = f"Reached max {max_steps} steps on {goal_id} without goal_met."
-            if not failures:
-                live_state, _, _ = browser_session.observe(force_refresh=True)
-                act = BrowserAction(
-                    step_number=len(step_results) + 1,
-                    action_type="assert_visible",
-                    selector="body",
-                    description=completion_reason,
-                )
-                shot_b64, _ = PlaywrightRunner._highlight_and_capture(
-                    page=browser_session.page,
-                    action=act,
-                    used_selector="body",
-                    step_number=act.step_number,
-                    total_steps=max_steps,
-                    scenario_title=goal_title,
-                    target_url=str(live_state.get("url") or target_url),
-                    status="failed",
-                    dom_snapshot=live_state.get("dom_excerpt"),
-                    error_message=completion_reason,
-                )
-                ev = browser_session.collector.build_failure_evidence(
-                    failure_id=f"{goal_id}-MAXSTEPS",
-                    scenario_id=goal_id,
-                    scenario_title=goal_title,
-                    step_number=act.step_number,
-                    current_url=str(live_state.get("url") or target_url),
-                    error_message=completion_reason,
-                    failed_selector="body",
-                    dom_excerpt=live_state.get("dom_excerpt"),
-                    screenshot_b64=shot_b64,
-                    action_description=completion_reason,
-                    page=browser_session.page,
-                )
-                failures.append(ev.model_dump())
+            if final_status == "passed" and stream_mgr and stream_id:
+                stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} PASSED ({len(step_results)} step(s)): {completion_reason}", status="success")
 
         browser_session.trace_manager.stop_trace(trace.trace_id, overall_status=final_status)
         return NavigationRunResult(
@@ -767,140 +492,56 @@ class NavigatorAgent:
         return fatal
 
     def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """LangGraph parent-graph node: supports Supervisor single-goal dispatch and legacy multi-goal runs."""
+        """LangGraph worker node executing a single dispatched task for PlannerSupervisor."""
         target_url = state.get("target_url", "https://example.com")
         dom_summary = state.get("dom_summary") or state.get("dom_snapshot")
-        use_live_browser = bool(state.get("use_live_browser", False))
-        record_traces = bool(state.get("record_traces", True))
         run_id = state.get("run_id")
         stream_id = state.get("stream_id")
         max_steps = int(state.get("max_steps_per_goal", 15))
         injected_session: Optional[BrowserSession] = state.get("browser_session")
-
         personas_data = (state.get("personas") or {}).get("personas") or []
         from ..browser.trace_manager import get_stream_manager
 
         stream_mgr = get_stream_manager() if stream_id else None
-
-        # Supervisor single-goal mode: execute one assigned goal and report back to planner_supervisor
-        current_goal = state.get("current_goal")
-        if current_goal:
-            if isinstance(current_goal, BaseModel):
-                current_goal = current_goal.model_dump()
-            healed_hint = state.get("healed_locator_hint")
-            persona_hint = _format_assigned_persona(state.get("assigned_persona"), personas_data)
-            res = self.execute_goal(
-                target_url=target_url,
-                goal=current_goal,
-                browser_session=injected_session,
-                dom_summary=dom_summary,
-                persona_hint=persona_hint,
-                healed_locator_hint=healed_hint,
-                max_steps=max_steps,
-                stream_id=stream_id,
-                run_id=run_id,
+        current_goal = state.get("current_goal") or {}
+        if isinstance(current_goal, BaseModel):
+            current_goal = current_goal.model_dump()
+        healed_hint = state.get("healed_locator_hint")
+        persona_hint = _format_assigned_persona(state.get("assigned_persona"), personas_data)
+        res = self.execute_goal(
+            target_url=target_url,
+            goal=current_goal,
+            browser_session=injected_session,
+            dom_summary=dom_summary,
+            persona_hint=persona_hint,
+            healed_locator_hint=healed_hint,
+            max_steps=max_steps,
+            stream_id=stream_id,
+            run_id=run_id,
+        )
+        if res.overall_status == "passed" and healed_hint:
+            res = res.model_copy(
+                update={"completion_reason": f"Verified after Supervisor self-healing retry: {res.completion_reason}"}
             )
-            if res.overall_status == "passed" and healed_hint:
-                res = res.model_copy(
-                    update={"completion_reason": f"Verified after Supervisor self-healing retry: {res.completion_reason}"}
-                )
-            res_dict = res.model_dump()
-            goal_failures = self._extract_goal_failures(res)
+        res_dict = res.model_dump()
+        goal_failures = self._extract_goal_failures(res)
 
-            existing_nav = list(state.get("navigation_results") or [])
-            replaced = False
-            for idx, entry in enumerate(existing_nav):
-                if isinstance(entry, dict) and entry.get("scenario_id") == res.scenario_id:
-                    existing_nav[idx] = res_dict
-                    replaced = True
-                    break
-            if not replaced:
-                existing_nav.append(res_dict)
+        existing_nav = list(state.get("navigation_results") or [])
+        replaced = False
+        for idx, entry in enumerate(existing_nav):
+            if isinstance(entry, dict) and entry.get("scenario_id") == res.scenario_id:
+                existing_nav[idx] = res_dict
+                replaced = True
+                break
+        if not replaced:
+            existing_nav.append(res_dict)
 
-            if stream_mgr and stream_id:
-                stream_mgr.update_partial(stream_id, "navigation_results", list(existing_nav))
-
-            return {
-                "navigation_results": existing_nav,
-                "last_goal_result": res_dict,
-                "last_goal_failures": goal_failures,
-                "current_agent": "navigator",
-            }
-
-        # Legacy standalone multi-goal mode
-        test_plan = state.get("test_plan") or {}
-        if hasattr(test_plan, "model_dump"):
-            test_plan = test_plan.model_dump()
-        goals = test_plan.get("goals") or test_plan.get("scenarios") or [
-            {"goal_id": "GOAL-01", "title": "Primary Navigation Smoke", "objective": "Verify main application view renders."}
-        ]
-
-        persona_summary = _format_assigned_persona(None, personas_data)
-        results: list[dict[str, Any]] = []
-        raw_failures: list[dict[str, Any]] = list(state.get("raw_failures") or [])
-
-        owns_session = False
-        session: Optional[BrowserSession] = injected_session
-        if session is None and use_live_browser and _has_playwright_chromium() and "staging.store.nexus" not in target_url:
-            session = BrowserSession(
-                target_url=target_url,
-                run_id=run_id,
-                stream_id=stream_id,
-                config=PlaywrightRunConfig(use_live_browser=True, record_traces=record_traces),
-            )
-            owns_session = True
-
-        try:
-            if owns_session and session is not None:
-                try:
-                    session.start()
-                except Exception as pre_exc:
-                    if session.preflight_failure_evidence:
-                        raw_failures.append(session.preflight_failure_evidence)
-                    else:
-                        raw_failures.append(
-                            {
-                                "failure_id": "PREFLIGHT-ERR",
-                                "scenario_id": "PREFLIGHT",
-                                "scenario_title": "Session Pre-Flight",
-                                "target_url": target_url,
-                                "current_url": str(getattr(session.page, "url", "") or "about:blank"),
-                                "error_message": str(pre_exc),
-                                "blocking_overlay": "#intro-overlay" if "intro-overlay" in str(pre_exc).lower() else None,
-                            }
-                        )
-                    logger.warning("[NavigatorAgent] Pre-flight failed: %s", pre_exc)
-
-            for goal in goals:
-                if isinstance(goal, BaseModel):
-                    goal = goal.model_dump()
-                res = self.execute_goal(
-                    target_url=target_url,
-                    goal=goal,
-                    browser_session=session,
-                    dom_summary=dom_summary,
-                    persona_hint=persona_summary,
-                    max_steps=max_steps,
-                    stream_id=stream_id,
-                    run_id=run_id,
-                )
-                results.append(res.model_dump())
-                raw_failures.extend(self._extract_goal_failures(res))
-
-                if stream_mgr and stream_id:
-                    stream_mgr.update_partial(stream_id, "navigation_results", list(results))
-        finally:
-            if owns_session and session is not None:
-                session.close()
-                if session.video_url and results:
-                    results[0]["video_url"] = session.video_url
+        if stream_mgr and stream_id:
+            stream_mgr.update_partial(stream_id, "navigation_results", list(existing_nav))
 
         return {
-            "navigation_results": results,
-            "raw_failures": raw_failures,
+            "navigation_results": existing_nav,
+            "last_goal_result": res_dict,
+            "last_goal_failures": goal_failures,
             "current_agent": "navigator",
         }
-
-
-def navigator_node(state: dict[str, Any]) -> dict[str, Any]:
-    return NavigatorAgent().run_node(state)

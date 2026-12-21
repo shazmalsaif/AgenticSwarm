@@ -8,7 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
-from .planner_agent import invoke_with_model_fallback, resolve_chat_model
+from ..services.llm_service import invoke_with_model_fallback, resolve_chat_model
 
 logger = logging.getLogger(__name__)
 

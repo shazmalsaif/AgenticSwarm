@@ -70,6 +70,7 @@ export type TestRunStatus = 'passed' | 'healed' | 'failed';
 
 export interface TestRunCreateRequest {
   project_id?: string | null;
+  repo_id?: string | null;
   target_url?: string | null;
   dom_summary?: string | null;
   dom_snapshot?: string | null;
@@ -104,6 +105,14 @@ export interface TestRunResponse {
   healing_report?: Record<string, unknown> | null;
   config_snapshot: Record<string, unknown>;
   created_at: string;
+}
+
+export interface TestRunStartResponse {
+  stream_id: string;
+  status: 'running';
+  target_url: string;
+  provider: string;
+  model_name: string;
 }
 
 export interface QuickHealRequest {
@@ -332,12 +341,22 @@ export interface CreatePullRequestRequest extends PullRequestPreviewRequest {
 
 export interface StreamStateResponse {
   stream_id: string;
+  run_id?: string | null;
   status: string;
   current_stage: string;
   stage_index: number;
   stage_message: string;
   frames: Record<string, unknown>[];
-  logs: string[];
+  logs: Array<
+    | string
+    | {
+        index?: number;
+        agent?: string;
+        message?: string;
+        status?: string;
+        timestamp?: string;
+      }
+  >;
   partial_results: Record<string, unknown>;
   video_urls: string[];
 }

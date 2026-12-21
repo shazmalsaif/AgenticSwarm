@@ -30,8 +30,12 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const {
     dataMode,
+    backendOnline,
+    liveFindingsCount,
     user,
     findings,
+    setDataMode,
+    showToast,
     openCmdk,
     toggleTheme,
     openAuth,
@@ -147,7 +151,11 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                 >
                   <span>{route.label}</span>
                   {isFindings ? (
-                    <span className="kbd-chip num">{findings.length}</span>
+                    <span className="kbd-chip num">
+                      {dataMode === 'live' && liveFindingsCount !== null
+                        ? liveFindingsCount
+                        : findings.length}
+                    </span>
                   ) : route.badge ? (
                     <span
                       className="badge badge-brand"
@@ -176,9 +184,38 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
             gap: '6px',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--ink-2)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--ink-2)', gap: '6px' }}>
             <span>Data Mode</span>
-            <span className="mono">{dataMode === 'live' ? 'Live API' : 'Sandbox'}</span>
+            <button
+              type="button"
+              className={`badge ${
+                dataMode === 'live'
+                  ? backendOnline === false
+                    ? 'badge-warn'
+                    : 'badge-ok'
+                  : ''
+              }`}
+              style={{ cursor: 'pointer', border: 0 }}
+              title="Click to toggle between Live API and Sandbox mode"
+              onClick={() => {
+                const next = dataMode === 'live' ? 'sandbox' : 'live';
+                setDataMode(next);
+                showToast(
+                  next === 'live'
+                    ? 'Switched to Live FastAPI Backend mode'
+                    : 'Switched to Demo Sandbox mode',
+                );
+              }}
+            >
+              <span className="badge-dot" aria-hidden="true" />
+              {dataMode === 'live'
+                ? backendOnline === false
+                  ? 'Live · Offline'
+                  : 'Live · Online'
+                : backendOnline
+                  ? 'Sandbox · API Up'
+                  : 'Sandbox'}
+            </button>
           </div>
           <div
             style={{

@@ -5,7 +5,7 @@ from app.config import settings
 # Configure engine with search_path pointing to agenticswarm schema and fast connect timeout
 connect_args = {
     "options": "-csearch_path=agenticswarm,public",
-    "connect_timeout": 4,
+    "connect_timeout": 2,
 }
 
 engine = create_engine(

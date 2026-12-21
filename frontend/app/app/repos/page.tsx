@@ -165,11 +165,11 @@ export default function ReposPage() {
   }, [dataMode, apiUrl]);
 
   const repos = useMemo<NormalizedRepo[]>(() => {
-    if (dataMode === 'live' && liveRepos !== null) {
-      return liveRepos.map(normalizeLiveRepo);
+    if (dataMode === 'live' && !usingFallback) {
+      return (liveRepos ?? []).map(normalizeLiveRepo);
     }
     return [...sandboxRepos, ...addedSandboxRepos].map(normalizeSandboxRepo);
-  }, [dataMode, liveRepos, sandboxRepos, addedSandboxRepos]);
+  }, [dataMode, usingFallback, liveRepos, sandboxRepos, addedSandboxRepos]);
 
   useEffect(() => {
     if (repos.length > 0 && !repos.some((r) => r.id === selectedRepoId)) {

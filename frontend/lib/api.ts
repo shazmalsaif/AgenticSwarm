@@ -27,6 +27,7 @@ import type {
   StreamStateResponse,
   TestRunCreateRequest,
   TestRunResponse,
+  TestRunStartResponse,
   TestRunStatus,
   TokenResponse,
   UserLogin,
@@ -390,6 +391,19 @@ export function getTestRun(runId: string, baseUrlOverride?: string | null): Prom
   );
 }
 
+export function startTestRun(
+  payload: TestRunCreateRequest,
+  baseUrlOverride?: string | null,
+): Promise<TestRunStartResponse> {
+  clearApiCache(API_ROUTES.testRuns);
+  clearApiCache(API_ROUTES.findings);
+  return requestJson<TestRunStartResponse>(
+    API_ROUTES.startTestRun,
+    { method: 'POST', body: JSON.stringify(payload) },
+    baseUrlOverride,
+  );
+}
+
 export function createTestRun(
   payload: TestRunCreateRequest,
   baseUrlOverride?: string | null,
@@ -398,7 +412,7 @@ export function createTestRun(
   clearApiCache(API_ROUTES.findings);
   return requestJson<TestRunResponse>(
     API_ROUTES.testRuns,
-    { method: 'POST', body: JSON.stringify(payload) },
+    { method: 'POST', body: JSON.stringify(payload), timeoutMs: 180_000 },
     baseUrlOverride,
   );
 }
@@ -408,7 +422,7 @@ export function rerunTestRun(runId: string, baseUrlOverride?: string | null): Pr
   clearApiCache(API_ROUTES.findings);
   return requestJson<TestRunResponse>(
     `${API_ROUTES.testRuns}/${encodeURIComponent(runId)}/rerun`,
-    { method: 'POST' },
+    { method: 'POST', timeoutMs: 180_000 },
     baseUrlOverride,
   );
 }
@@ -453,6 +467,13 @@ export function getStreamState(
 
 export function getTestRunStreamUrl(streamId: string, baseUrlOverride?: string | null): string {
   return `${resolveApiBaseUrl(baseUrlOverride)}${API_ROUTES.stream(streamId)}`;
+}
+
+export function resolveMediaUrl(path: string, baseUrlOverride?: string | null): string {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${resolveApiBaseUrl(baseUrlOverride)}${normalized}`;
 }
 
 /* ---------------- Findings ---------------- */

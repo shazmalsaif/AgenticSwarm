@@ -11,9 +11,12 @@ import React, {
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/components/AppProvider';
 import {
+  clearApiCache,
+  getStreamState,
   getTestRun,
   getTestRunStreamUrl,
   listTestRuns,
+  resolveMediaUrl,
 } from '@/lib/api';
 import { TRACE_STEPS } from '@/lib/demo-data';
 import type { TestRunResponse } from '@/lib/types';
@@ -152,7 +155,7 @@ function mapRunArtifactsToSteps(
 function TraceStudioContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { dataMode, apiUrl, runs, showToast } = useApp();
+  const { dataMode, apiUrl, runs, addRun, refreshBackendStatus, showToast } = useApp();
 
   const paramRunId = searchParams.get('runId') ?? '';
   const paramStreamId = searchParams.get('streamId') ?? '';
@@ -171,23 +174,42 @@ function TraceStudioContent() {
   const [tracePlaying, setTracePlaying] = useState<boolean>(true);
   const [traceSpeed, setTraceSpeed] = useState<number>(1);
   const [traceTab, setTraceTab] = useState<InspectorTab>('network');
+  const [viewMode, setViewMode] = useState<'frames' | 'video'>('frames');
   const [stopDialogOpen, setStopDialogOpen] = useState<boolean>(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const stopDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const sessionOptions = useMemo(() => {
-    const map = new Map<string, { id: string; url: string }>();
-    for (const r of liveRunList) {
-      map.set(r.id, { id: r.id, url: r.target_url });
-    }
-    for (const r of runs) {
-      if (!map.has(r.id)) {
-        map.set(r.id, { id: r.id, url: r.url });
+    const map = new Map<string, { id: string; url: string; label?: string }>();
+    if (dataMode === 'live') {
+      if (paramStreamId && !loadedRun) {
+        const streamKey = `stream:${paramStreamId}`;
+        const rawUrl = paramUrl || 'Live stream';
+        const host = rawUrl.replace(/^https?:\/\//, '');
+        map.set(streamKey, {
+          id: streamKey,
+          url: rawUrl,
+          label: `LIVE · ${host}`,
+        });
       }
+      for (const r of liveRunList) {
+        map.set(r.id, { id: r.id, url: r.target_url });
+      }
+      if (loadedRun && !map.has(loadedRun.id)) {
+        map.set(loadedRun.id, { id: loadedRun.id, url: loadedRun.target_url });
+      }
+      if (paramRunId && !paramRunId.startsWith('run_84') && !map.has(paramRunId)) {
+        map.set(paramRunId, {
+          id: paramRunId,
+          url: paramUrl || '',
+        });
+      }
+      return Array.from(map.values());
     }
-    if (loadedRun && !map.has(loadedRun.id)) {
-      map.set(loadedRun.id, { id: loadedRun.id, url: loadedRun.target_url });
+
+    for (const r of runs) {
+      map.set(r.id, { id: r.id, url: r.url });
     }
     if (paramRunId && !map.has(paramRunId)) {
       map.set(paramRunId, {
@@ -196,14 +218,21 @@ function TraceStudioContent() {
       });
     }
     return Array.from(map.values());
-  }, [liveRunList, loadedRun, paramRunId, paramUrl, runs]);
+  }, [dataMode, liveRunList, loadedRun, paramRunId, paramStreamId, paramUrl, runs]);
 
-  const activeRunId = paramRunId || sessionOptions[0]?.id || 'run_84f2';
+  const activeRunId =
+    dataMode === 'live'
+      ? paramRunId && !paramRunId.startsWith('run_84')
+        ? paramRunId
+        : paramStreamId && !loadedRun
+          ? `stream:${paramStreamId}`
+          : loadedRun?.id || sessionOptions[0]?.id || ''
+      : paramRunId || sessionOptions[0]?.id || 'run_84f2';
   const activeRunUrl =
     paramUrl ||
     loadedRun?.target_url ||
     sessionOptions.find((s) => s.id === activeRunId)?.url ||
-    'https://staging.acme.dev/checkout';
+    (dataMode === 'live' ? '' : 'https://staging.acme.dev/checkout');
 
   useEffect(() => {
     if (dataMode !== 'live') {
@@ -224,8 +253,15 @@ function TraceStudioContent() {
   }, [apiUrl, dataMode]);
 
   useEffect(() => {
-    if (dataMode !== 'live' || !activeRunId) {
-      setLoadedRun(null);
+    if (
+      dataMode !== 'live' ||
+      !activeRunId ||
+      activeRunId.startsWith('stream:') ||
+      activeRunId.startsWith('run_84')
+    ) {
+      if (!paramStreamId) {
+        setLoadedRun(null);
+      }
       return;
     }
     let ignore = false;
@@ -239,7 +275,7 @@ function TraceStudioContent() {
     return () => {
       ignore = true;
     };
-  }, [activeRunId, apiUrl, dataMode]);
+  }, [activeRunId, apiUrl, dataMode, paramStreamId]);
 
   useEffect(() => {
     setStreamFrames([]);
@@ -255,6 +291,54 @@ function TraceStudioContent() {
     const es = new EventSource(streamUrl);
     eventSourceRef.current = es;
     setSseStatus('streaming');
+
+    getStreamState(paramStreamId, apiUrl)
+      .then((state) => {
+        if (Array.isArray(state.frames) && state.frames.length > 0) {
+          const restored = state.frames as StreamFramePayload[];
+          setStreamFrames(restored);
+          setTraceStep(restored.length - 1);
+        }
+        if (Array.isArray(state.logs) && state.logs.length > 0) {
+          setStreamLogs(
+            state.logs.map((entry) =>
+              typeof entry === 'string'
+                ? entry
+                : `[${entry.agent ?? 'Swarm'}] ${entry.message ?? ''}`,
+            ),
+          );
+        }
+        if (state.stage_message) {
+          setSseStage(
+            `${state.current_stage ? `${state.current_stage}: ` : ''}${state.stage_message}`,
+          );
+        }
+        if (state.status === 'completed' || state.status === 'failed') {
+          setSseStatus(state.status === 'completed' ? 'completed' : 'error');
+          setTraceStep(0);
+          setTracePlaying(true);
+          es.close();
+          if (state.run_id) {
+            clearApiCache('/api/test-runs');
+            clearApiCache('/api/findings');
+            getTestRun(state.run_id, apiUrl)
+              .then((res) => {
+                setLoadedRun(res);
+                setLiveRunList((prev) => [res, ...prev.filter((r) => r.id !== res.id)]);
+                addRun({
+                  id: res.id,
+                  url: res.target_url,
+                  status: res.status,
+                  personas: res.personas_count,
+                  healed: res.healed_count,
+                  provider: res.provider ?? 'deterministic',
+                });
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
 
     const handleStage = (ev: MessageEvent) => {
       try {
@@ -298,12 +382,27 @@ function TraceStudioContent() {
 
     const handleComplete = (ev: MessageEvent) => {
       setSseStatus('completed');
-      setTracePlaying(false);
+      setTraceStep(0);
+      setTracePlaying(true);
+      clearApiCache('/api/test-runs');
+      clearApiCache('/api/findings');
+      void refreshBackendStatus();
       try {
         const payload = JSON.parse(ev.data) as { run_id?: string };
         if (payload.run_id) {
           getTestRun(payload.run_id, apiUrl)
-            .then((res) => setLoadedRun(res))
+            .then((res) => {
+              setLoadedRun(res);
+              setLiveRunList((prev) => [res, ...prev.filter((r) => r.id !== res.id)]);
+              addRun({
+                id: res.id,
+                url: res.target_url,
+                status: res.status,
+                personas: res.personas_count,
+                healed: res.healed_count,
+                provider: res.provider ?? 'deterministic',
+              });
+            })
             .catch(() => {});
         }
       } catch {
@@ -333,7 +432,7 @@ function TraceStudioContent() {
         eventSourceRef.current = null;
       }
     };
-  }, [apiUrl, dataMode, paramStreamId]);
+  }, [addRun, apiUrl, dataMode, paramStreamId, refreshBackendStatus]);
 
   const steps = useMemo<DisplayTraceStep[]>(() => {
     if (streamFrames.length > 0) {
@@ -381,6 +480,32 @@ function TraceStudioContent() {
       }
     }
 
+    if (paramStreamId && dataMode === 'live') {
+      return [
+        {
+          id: `live-init-${paramStreamId}`,
+          agent: 'PlannerSupervisor',
+          action: sseStage || 'Starting Chromium & Planner Supervisor…',
+          url: activeRunUrl,
+          http: sseStatus === 'error' ? 'ERROR' : 'LIVE SSE',
+          cursor: [220, 116],
+          locator: paramStreamId,
+          net:
+            streamLogs.length > 0
+              ? streamLogs.join('\n')
+              : 'Waiting for first live browser step and agent logs…',
+          dom: `<!-- Live stream ${paramStreamId} initializing for ${activeRunUrl} -->`,
+          rag: sseStage || 'Streaming live LangGraph execution…',
+          screenshotB64: null,
+          statusLabel: sseStatus,
+        },
+      ];
+    }
+
+    if (dataMode === 'live') {
+      return [];
+    }
+
     return TRACE_STEPS.map((st, idx) => ({
       id: `demo-${idx}`,
       agent: st.agent,
@@ -394,16 +519,24 @@ function TraceStudioContent() {
       rag: st.rag,
       screenshotB64: null,
     }));
-  }, [activeRunUrl, loadedRun, paramStreamId, paramUrl, sseStage, streamFrames, streamLogs]);
+  }, [activeRunUrl, dataMode, loadedRun, paramStreamId, paramUrl, sseStage, sseStatus, streamFrames, streamLogs]);
 
   const clampedStep = steps.length > 0 ? Math.min(traceStep, steps.length - 1) : 0;
-  const activeStep = steps[clampedStep] ?? steps[0];
+  const activeStep: DisplayTraceStep | null = steps[clampedStep] ?? steps[0] ?? null;
+
+  useEffect(() => {
+    if (loadedRun?.video_urls && loadedRun.video_urls.length > 0) {
+      setViewMode('video');
+    } else {
+      setViewMode('frames');
+    }
+  }, [loadedRun?.id, loadedRun?.video_urls]);
 
   useEffect(() => {
     if (!tracePlaying || steps.length <= 1 || sseStatus === 'streaming') {
       return;
     }
-    const intervalMs = Math.max(400, Math.round(2600 / traceSpeed));
+    const intervalMs = Math.max(220, Math.round(900 / traceSpeed));
     const timer = setInterval(() => {
       setTraceStep((prev) => (prev + 1) % steps.length);
     }, intervalMs);
@@ -422,6 +555,7 @@ function TraceStudioContent() {
 
   const handleSessionChange = useCallback(
     (nextRunId: string) => {
+      if (!nextRunId || nextRunId.startsWith('stream:')) return;
       const target = sessionOptions.find((s) => s.id === nextRunId);
       const nextUrl = target?.url ?? activeRunUrl;
       setTraceStep(0);
@@ -459,8 +593,9 @@ function TraceStudioContent() {
     return { cls: 'badge-ok', text: 'SSE Ready' };
   }, [sseStage, sseStatus]);
 
-  const inspectorText =
-    traceTab === 'network'
+  const inspectorText = !activeStep
+    ? 'No live trace selected yet. Launch a run to inspect Network, DOM, and Code RAG details.'
+    : traceTab === 'network'
       ? activeStep.net
       : traceTab === 'dom'
         ? activeStep.dom
@@ -485,13 +620,18 @@ function TraceStudioContent() {
           <select
             id="trace-session-select"
             value={activeRunId}
+            disabled={sessionOptions.length === 0}
             onChange={(e) => handleSessionChange(e.target.value)}
           >
-            {sessionOptions.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.id} · {item.url.replace(/^https?:\/\//, '')}
-              </option>
-            ))}
+            {sessionOptions.length === 0 ? (
+              <option value="">No live runs yet</option>
+            ) : (
+              sessionOptions.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label || `${item.id} · ${item.url.replace(/^https?:\/\//, '')}`}
+                </option>
+              ))
+            )}
           </select>
           <span className={`badge ${sseBadge.cls}`}>
             <span className="badge-dot" aria-hidden="true" />
@@ -538,7 +678,26 @@ function TraceStudioContent() {
             <option value="0.5">0.5x</option>
             <option value="1">1x</option>
             <option value="2">2x</option>
+            <option value="4">4x</option>
           </select>
+          {loadedRun?.video_urls && loadedRun.video_urls.length > 0 ? (
+            <div style={{ display: 'inline-flex', gap: '4px' }}>
+              <button
+                type="button"
+                className={`choice-pill${viewMode === 'video' ? ' active' : ''}`}
+                onClick={() => setViewMode('video')}
+              >
+                Video Replay
+              </button>
+              <button
+                type="button"
+                className={`choice-pill${viewMode === 'frames' ? ' active' : ''}`}
+                onClick={() => setViewMode('frames')}
+              >
+                Step Frames
+              </button>
+            </div>
+          ) : null}
           <button
             type="button"
             className="btn btn-danger"
@@ -563,29 +722,35 @@ function TraceStudioContent() {
           >
             <span>Step Timeline</span>
             <span className="mono num">
-              {clampedStep + 1} / {steps.length}
+              {steps.length === 0 ? '0 / 0' : `${clampedStep + 1} / ${steps.length}`}
             </span>
           </div>
 
           <div className="step-log">
-            {steps.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`trace-step-btn${idx === clampedStep ? ' active' : ''}`}
-                onClick={() => {
-                  setTraceStep(idx);
-                  setTracePlaying(false);
-                }}
-              >
-                <div>
-                  <strong>{item.agent}</strong>
-                </div>
-                <div style={{ color: 'var(--ink-2)', marginTop: '2px' }}>
-                  {item.action}
-                </div>
-              </button>
-            ))}
+            {steps.length === 0 ? (
+              <div style={{ fontSize: '12.5px', color: 'var(--ink-2)', padding: '8px 4px' }}>
+                No live trace selected yet.
+              </div>
+            ) : (
+              steps.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`trace-step-btn${idx === clampedStep ? ' active' : ''}`}
+                  onClick={() => {
+                    setTraceStep(idx);
+                    setTracePlaying(false);
+                  }}
+                >
+                  <div>
+                    <strong>{item.agent}</strong>
+                  </div>
+                  <div style={{ color: 'var(--ink-2)', marginTop: '2px' }}>
+                    {item.action}
+                  </div>
+                </button>
+              ))
+            )}
           </div>
         </div>
 
@@ -593,130 +758,198 @@ function TraceStudioContent() {
           className="panel"
           style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}
         >
-          <div className="browser-sim" style={{ minHeight: '360px' }}>
-            <div className="browser-url-bar">
-              <span translate="no">{activeStep.url}</span>
-              <span className="mono">{activeStep.http}</span>
-            </div>
-
-            {activeStep.screenshotB64 ? (
-              <div
-                style={{
-                  position: 'relative',
-                  flex: 1,
-                  background: '#0A0F1C',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  overflow: 'hidden',
-                }}
+          {!activeStep ? (
+            <div
+              className="info-box"
+              style={{
+                minHeight: '320px',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                textAlign: 'center',
+                gap: '10px',
+                padding: '28px',
+              }}
+            >
+              <strong style={{ fontSize: '15px', color: 'var(--ink)' }}>
+                No live trace selected yet
+              </strong>
+              <p style={{ fontSize: '13px', color: 'var(--ink-2)', maxWidth: '380px' }}>
+                Launch a run from <strong>Launch Swarm Run</strong> to stream live Playwright steps here.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary btn-pill"
+                onClick={() => router.push('/app/run')}
               >
-                <img
-                  src={formatScreenshotSrc(activeStep.screenshotB64)}
-                  alt={`${activeStep.agent}: ${activeStep.action}`}
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    maxHeight: '340px',
-                    objectFit: 'contain',
-                    display: 'block',
-                  }}
-                />
-                <span
-                  className="badge badge-brand"
-                  style={{
-                    position: 'absolute',
-                    left: '10px',
-                    bottom: '10px',
-                    background: 'rgba(10, 15, 28, 0.85)',
-                    color: '#FFFFFF',
-                  }}
-                >
-                  {activeStep.agent} · {activeStep.action}
-                </span>
-              </div>
-            ) : (
-              <div className="browser-canvas">
-                <div className="sim-box">
-                  <div className="sim-title">Active Route Inspection</div>
-                  <div className="sim-row">
-                    <span>Persona</span>
-                    <span>Guest Mobile Shopper</span>
-                  </div>
-                  <div className="sim-row">
-                    <span>Agent</span>
-                    <span className="mono">{activeStep.agent}</span>
-                  </div>
-                  <div className="sim-row">
-                    <span>Action</span>
-                    <span>{activeStep.action}</span>
-                  </div>
-                </div>
-
-                <div className="sim-box">
-                  <div className="sim-title">Target Element</div>
-                  <div className="sim-row">
-                    <span>Role</span>
-                    <span className="mono">button</span>
-                  </div>
-                  <div className="sim-row">
-                    <span>Name</span>
-                    <span className="mono">Checkout</span>
-                  </div>
-                  <div className="sim-btn targeted">Checkout</div>
-                </div>
-
-                <div
-                  className="agent-cursor-tag"
-                  style={{
-                    transform: `translate(${activeStep.cursor[0]}px, ${activeStep.cursor[1]}px)`,
-                  }}
-                  aria-hidden="true"
-                >
-                  <svg width="14" height="14" viewBox="0 0 16 16">
-                    <path
-                      d="M2 1l11 7-4.5 1.4L6 14 2 1z"
-                      fill="#0F766E"
-                      stroke="#FFFFFF"
-                      strokeWidth="1.2"
-                    />
-                  </svg>
-                  <span
-                    className="cursor-pill"
-                    style={{ background: '#0F766E' }}
-                    translate="no"
-                  >
-                    Swarm
+                Launch Swarm Run
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="browser-sim" style={{ minHeight: '360px' }}>
+                <div className="browser-url-bar">
+                  <span translate="no">{activeStep.url}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                    {sseStatus === 'streaming' ? (
+                      <span className="badge badge-ok" style={{ padding: '1px 7px', fontSize: '10px' }}>
+                        <span className="badge-dot" aria-hidden="true" />
+                        LIVE
+                      </span>
+                    ) : null}
+                    <span className="mono">{activeStep.http}</span>
                   </span>
                 </div>
-              </div>
-            )}
-          </div>
 
-          <div className="trace-scrubber-row">
-            <label htmlFor="trace-scrubber" className="sr-only">
-              Trace frame scrubber
-            </label>
-            <input
-              id="trace-scrubber"
-              type="range"
-              min={0}
-              max={Math.max(0, steps.length - 1)}
-              value={clampedStep}
-              onChange={(e) => {
-                setTraceStep(Number(e.target.value));
-                setTracePlaying(false);
-              }}
-              style={{ flex: '1 1 160px', minWidth: 0 }}
-            />
-            <span
-              className="mono"
-              style={{ fontSize: '12px', color: 'var(--ink-2)', overflowWrap: 'anywhere' }}
-              translate="no"
-            >
-              {activeStep.locator}
-            </span>
-          </div>
+                {viewMode === 'video' && loadedRun?.video_urls && loadedRun.video_urls.length > 0 ? (
+                  <div
+                    style={{
+                      position: 'relative',
+                      flex: 1,
+                      background: '#0A0F1C',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <video
+                      controls
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      src={resolveMediaUrl(loadedRun.video_urls[0], apiUrl)}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        maxHeight: '360px',
+                        objectFit: 'contain',
+                        display: 'block',
+                      }}
+                    />
+                  </div>
+                ) : activeStep.screenshotB64 ? (
+                  <div
+                    style={{
+                      position: 'relative',
+                      flex: 1,
+                      background: '#0A0F1C',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <img
+                      src={formatScreenshotSrc(activeStep.screenshotB64)}
+                      alt={`${activeStep.agent}: ${activeStep.action}`}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        maxHeight: '340px',
+                        objectFit: 'contain',
+                        display: 'block',
+                      }}
+                    />
+                    <span
+                      className="badge badge-brand"
+                      style={{
+                        position: 'absolute',
+                        left: '10px',
+                        bottom: '10px',
+                        background: 'rgba(10, 15, 28, 0.85)',
+                        color: '#FFFFFF',
+                      }}
+                    >
+                      {activeStep.agent} · {activeStep.action}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="browser-canvas">
+                    <div className="sim-box">
+                      <div className="sim-title">Active Route Inspection</div>
+                      <div className="sim-row">
+                        <span>Persona</span>
+                        <span>Guest Mobile Shopper</span>
+                      </div>
+                      <div className="sim-row">
+                        <span>Agent</span>
+                        <span className="mono">{activeStep.agent}</span>
+                      </div>
+                      <div className="sim-row">
+                        <span>Action</span>
+                        <span>{activeStep.action}</span>
+                      </div>
+                    </div>
+
+                    <div className="sim-box">
+                      <div className="sim-title">Target Element</div>
+                      <div className="sim-row">
+                        <span>Role</span>
+                        <span className="mono">button</span>
+                      </div>
+                      <div className="sim-row">
+                        <span>Name</span>
+                        <span className="mono">Checkout</span>
+                      </div>
+                      <div className="sim-btn targeted">Checkout</div>
+                    </div>
+
+                    <div
+                      className="agent-cursor-tag"
+                      style={{
+                        transform: `translate(${activeStep.cursor[0]}px, ${activeStep.cursor[1]}px)`,
+                      }}
+                      aria-hidden="true"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 16 16">
+                        <path
+                          d="M2 1l11 7-4.5 1.4L6 14 2 1z"
+                          fill="#0F766E"
+                          stroke="#FFFFFF"
+                          strokeWidth="1.2"
+                        />
+                      </svg>
+                      <span
+                        className="cursor-pill"
+                        style={{ background: '#0F766E' }}
+                        translate="no"
+                      >
+                        Swarm
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="trace-scrubber-row">
+                <label htmlFor="trace-scrubber" className="sr-only">
+                  Trace frame scrubber
+                </label>
+                <input
+                  id="trace-scrubber"
+                  type="range"
+                  min={0}
+                  max={Math.max(0, steps.length - 1)}
+                  value={clampedStep}
+                  onChange={(e) => {
+                    setTraceStep(Number(e.target.value));
+                    setTracePlaying(false);
+                  }}
+                  style={{ flex: '1 1 160px', minWidth: 0 }}
+                />
+                <span
+                  className="mono"
+                  style={{ fontSize: '12px', color: 'var(--ink-2)', overflowWrap: 'anywhere' }}
+                  translate="no"
+                >
+                  {activeStep.locator}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="panel" style={{ display: 'flex', flexDirection: 'column' }}>

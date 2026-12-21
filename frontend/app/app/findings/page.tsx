@@ -253,11 +253,11 @@ export default function FindingsPage() {
   }, [dataMode, apiUrl]);
 
   const items = useMemo<NormalizedFinding[]>(() => {
-    if (dataMode === 'live' && liveFindings !== null) {
-      return liveFindings.map(normalizeLiveFinding);
+    if (dataMode === 'live' && !usingFallback) {
+      return (liveFindings ?? []).map(normalizeLiveFinding);
     }
     return sandboxFindings.map(normalizeSandboxFinding);
-  }, [dataMode, liveFindings, sandboxFindings]);
+  }, [dataMode, usingFallback, liveFindings, sandboxFindings]);
 
   const filtered = useMemo(() => {
     return items.filter((item) => {

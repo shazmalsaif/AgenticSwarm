@@ -338,6 +338,7 @@ export const API_ROUTES = {
   me: '/api/auth/me',
   projects: '/api/projects',
   testRuns: '/api/test-runs',
+  startTestRun: '/api/test-runs/start',
   models: '/api/test-runs/models',
   healLocator: '/api/test-runs/heal-locator',
   stream: (streamId: string) => `/api/test-runs/stream/${encodeURIComponent(streamId)}`,
@@ -421,6 +422,13 @@ export const TRACE_STEPS: TraceStepItem[] = [
 ];
 
 export const DEFAULT_MODELS: ModelOption[] = [
+  {
+    id: 'bedrock:global.amazon.nova-2-lite-v1:0',
+    provider: 'bedrock',
+    model_name: 'global.amazon.nova-2-lite-v1:0',
+    label: 'Amazon Nova 2 Lite • AWS Bedrock Global (Recommended)',
+    configured: true,
+  },
   {
     id: 'google_genai:gemini-helium',
     provider: 'google_genai',

@@ -243,6 +243,30 @@ class EvidenceCollector:
             action_description=action_description,
         )
 
+    def mark_step_cursor(self) -> dict[str, int]:
+        """Snapshot current telemetry buffer lengths before executing a browser step."""
+        return {
+            "console": len(self.console_errors),
+            "network": len(self.network_failures),
+            "page": len(self.page_errors),
+        }
+
+    def get_step_delta(self, cursor: dict[str, int]) -> dict[str, list[str]]:
+        """Return only new console, network, and uncaught page errors emitted since cursor."""
+        c_idx = int(cursor.get("console", 0))
+        n_idx = int(cursor.get("network", 0))
+        p_idx = int(cursor.get("page", 0))
+        new_console = list(self.console_errors[c_idx:])
+        new_network = list(self.network_failures[n_idx:])
+        new_page = list(self.page_errors[p_idx:])
+        return {
+            "console_errors": new_console,
+            "network_failures": new_network,
+            "page_errors": new_page,
+            "server_errors": [n for n in new_network if n.startswith("HTTP 5")],
+            "client_errors": [n for n in new_network if n.startswith("HTTP 4")],
+        }
+
     def reset(self) -> None:
         """Clear collected console, network, and status telemetry buffers."""
         self.console_errors.clear()

@@ -99,30 +99,30 @@ export default function ConsoleOverviewPage() {
     };
   }, [apiUrl, dataMode, showToast]);
 
-  const useLivePayload = dataMode === 'live' && !liveFallback && liveRuns !== null;
+  const useLivePayload = dataMode === 'live' && !liveFallback;
 
   const displayRuns = useMemo<SandboxRun[]>(() => {
-    if (useLivePayload && liveRuns) {
-      return liveRuns.map(mapLiveRunToRow);
+    if (useLivePayload) {
+      return (liveRuns ?? []).map(mapLiveRunToRow);
     }
     return runs;
   }, [liveRuns, runs, useLivePayload]);
 
   const healedFindingsCount = useMemo(() => {
-    if (useLivePayload && liveFindings) {
-      return liveFindings.filter((f) => f.status === 'healed').length;
+    if (useLivePayload) {
+      return (liveFindings ?? []).filter((f) => f.status === 'healed').length;
     }
     return findings.filter((f) => f.status === 'healed').length;
   }, [findings, liveFindings, useLivePayload]);
 
   const openFindingsCount = useMemo(() => {
-    if (useLivePayload && liveFindings) {
-      return liveFindings.filter((f) => f.status === 'open').length;
+    if (useLivePayload) {
+      return (liveFindings ?? []).filter((f) => f.status === 'open').length;
     }
     return findings.filter((f) => f.status === 'open').length;
   }, [findings, liveFindings, useLivePayload]);
 
-  const repoCount = useLivePayload && liveRepos ? liveRepos.length : repos.length;
+  const repoCount = useLivePayload ? (liveRepos ?? []).length : repos.length;
 
   const { totalRuns, passedCount, healedCount, failedCount } = useMemo(() => {
     let passed = 0;

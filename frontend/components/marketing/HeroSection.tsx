@@ -127,17 +127,7 @@ export function HeroSection() {
     }
 
     setUrlError('');
-    const newId = `run_${Math.floor(1000 + Math.random() * 9000)}`;
-    addRun({
-      id: newId,
-      url: val,
-      status: 'healed',
-      personas: 3,
-      healed: 1,
-      provider: 'google_genai',
-    });
-    showToast(`Started swarm run ${newId}`);
-    router.push(`/app/trace?url=${encodeURIComponent(val)}`);
+    router.push(`/app/run?url=${encodeURIComponent(val)}`);
   };
 
   const sc = HERO_SCENARIOS[activeScenario];
