@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Literal, Optional, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -101,6 +102,7 @@ class TriageAgent:
         "CRITICAL RULES:\n"
         "- If Current URL is 'about:blank' or empty -> ALWAYS classify as NAVIGATION_MISSING (NEVER backend/network).\n"
         "- If a visible Blocking Overlay (#intro-overlay, modal, dialog backdrop) intercepted clicks -> ALWAYS classify as OVERLAY_BLOCKING (NEVER backend/network).\n"
+        "- If the target was a transient loading/disabled button state (e.g. 'SENDING...', 'LOADING...', 'SUBMITTING...') that timed out -> classify as ASSERTION_FAILURE with needs_healing=False (NOT SELECTOR_DRIFT).\n"
         "- Set needs_healing=True and recommended_next_agent='healing_agent' ONLY for SELECTOR_DRIFT with healthy backend."
     )
 
@@ -204,6 +206,29 @@ class TriageAgent:
                 evidence_highlights=[
                     f"blocking_overlay={ov_name}",
                     f"current_url={item.current_url or item.target_url}",
+                    item.error_message[:140],
+                ],
+            )
+
+        sel_and_desc = f"{item.failed_selector or ''} {item.action_description or ''}"
+        is_transient_btn = bool(
+            re.search(r"\b(sending|loading|submitting|saving|processing|please\s+wait)\b", sel_and_desc, re.I)
+        )
+        if is_transient_btn and any(tok in err_low for tok in ("timeout", "disabled", "not visible")):
+            return TriageDiagnosis(
+                failure_id=item.failure_id or "FAIL-001",
+                category="ASSERTION_FAILURE",
+                severity="low",
+                confidence=0.95,
+                root_cause_summary=(
+                    "Target was a transient loading/disabled button state (e.g. 'SENDING...') rather than "
+                    "selector drift; do not heal or retry."
+                ),
+                verdict="Transient Loading/Disabled State",
+                needs_healing=False,
+                recommended_next_agent="human_review",
+                evidence_highlights=[
+                    f"target={sel_and_desc.strip()[:120]}",
                     item.error_message[:140],
                 ],
             )

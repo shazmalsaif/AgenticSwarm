@@ -100,6 +100,7 @@ function LaunchRunContent() {
   );
   const [liveRepos, setLiveRepos] = useState<RepositoryResponse[] | null>(null);
   const [personaCount, setPersonaCount] = useState<number>(3);
+  const [maxTurns, setMaxTurns] = useState<number>(60);
   const [objectiveInput, setObjectiveInput] = useState<string>('');
   const [useLiveBrowser, setUseLiveBrowser] = useState<boolean>(true);
   const [recordTraces, setRecordTraces] = useState<boolean>(true);
@@ -177,6 +178,7 @@ function LaunchRunContent() {
       target_url: targetUrl.trim(),
       repo_id: selectedRepoId || null,
       persona_count: personaCount,
+      max_turns: maxTurns,
       objectives,
       provider,
       model_name: modelName,
@@ -188,6 +190,7 @@ function LaunchRunContent() {
     modelName,
     objectives,
     personaCount,
+    maxTurns,
     provider,
     recordTraces,
     selectedRepoId,
@@ -251,6 +254,7 @@ function LaunchRunContent() {
       target_url: cleanUrl,
       objectives,
       persona_count: personaCount,
+      max_turns: maxTurns,
       provider,
       model_name: modelName,
       use_live_browser: useLiveBrowser,
@@ -392,19 +396,37 @@ function LaunchRunContent() {
             </div>
           </div>
 
-          <div className="field-group">
-            <label htmlFor="run-persona-range">
-              Synthetic QA Personas (<span className="num">{personaCount}</span>)
-            </label>
-            <input
-              id="run-persona-range"
-              name="persona_count"
-              type="range"
-              min={1}
-              max={8}
-              value={personaCount}
-              onChange={(e) => setPersonaCount(Number(e.target.value))}
-            />
+          <div className="split-2">
+            <div className="field-group">
+              <label htmlFor="run-persona-range">
+                Synthetic QA Personas (<span className="num">{personaCount}</span>)
+              </label>
+              <input
+                id="run-persona-range"
+                name="persona_count"
+                type="range"
+                min={1}
+                max={8}
+                value={personaCount}
+                onChange={(e) => setPersonaCount(Number(e.target.value))}
+              />
+            </div>
+
+            <div className="field-group">
+              <label htmlFor="run-max-turns-range">
+                Max ReAct Turns (<span className="num">{maxTurns}</span>)
+              </label>
+              <input
+                id="run-max-turns-range"
+                name="max_turns"
+                type="range"
+                min={10}
+                max={250}
+                step={5}
+                value={maxTurns}
+                onChange={(e) => setMaxTurns(Number(e.target.value))}
+              />
+            </div>
           </div>
 
           <div className="field-group">

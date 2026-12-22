@@ -465,6 +465,17 @@ export function getStreamState(
   );
 }
 
+export function stopTestRunStream(
+  streamId: string,
+  baseUrlOverride?: string | null,
+): Promise<{ stream_id: string; stop_requested: boolean }> {
+  return requestJson<{ stream_id: string; stop_requested: boolean }>(
+    API_ROUTES.stopStream(streamId),
+    { method: 'POST', skipCache: true, cacheTtlMs: 0 },
+    baseUrlOverride,
+  );
+}
+
 export function getTestRunStreamUrl(streamId: string, baseUrlOverride?: string | null): string {
   return `${resolveApiBaseUrl(baseUrlOverride)}${API_ROUTES.stream(streamId)}`;
 }

@@ -14,15 +14,28 @@ from backend.app.agent.healing_agent import build_swarm_graph
 class _StubSequencePlanner:
     """Stub ReAct planner that emits one task per turn from a goal list, then finishes."""
 
-    def __init__(self, goals: list[dict[str, Any]]) -> None:
+    def __init__(self, goals: list[dict[str, Any]], request_persona_brief: str | None = None) -> None:
         self.goals = goals
+        self.request_persona_brief = request_persona_brief
+        self._persona_requested = False
         self.calls = 0
 
     def decide_next_turn(self, *, memory, turn_number: int, **kwargs):
         from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
 
-        idx = self.calls
         self.calls += 1
+        if self.request_persona_brief and not self._persona_requested:
+            self._persona_requested = True
+            return (
+                SupervisorTurnDecision(
+                    thought="Need persona data before testing form flow",
+                    decision="request_persona",
+                    active_task_id=self.goals[0]["goal_id"] if self.goals else "T1",
+                    persona_brief=self.request_persona_brief,
+                ),
+                "stub-model",
+            )
+        idx = self.calls - (2 if self._persona_requested else 1)
         if idx < len(self.goals):
             g = self.goals[idx]
             gid = g["goal_id"]
@@ -184,7 +197,7 @@ def test_closed_loop_healing_and_persona_assignment() -> None:
             [],
         )
 
-    planner = _StubSequencePlanner(goals)
+    planner = _StubSequencePlanner(goals, request_persona_brief="Buyer persona for checkout")
     persona = _StubPersona(personas)
     navigator = _StubNavigator(nav_handler)
     triage = _StubTriage("SELECTOR_DRIFT", True)
@@ -198,7 +211,7 @@ def test_closed_loop_healing_and_persona_assignment() -> None:
     )
     out = graph.invoke({"target_url": "https://example.com", "max_heal_retries_per_goal": 1}, config={"recursion_limit": 80})
 
-    assert planner.calls == 3
+    assert planner.calls == 4
     assert persona.calls == 1
     assert triage.calls == 1
     assert healing.calls == 1
@@ -336,7 +349,7 @@ def test_plan_guided_navigator_executes_steps_without_llm() -> None:
                 None,
             )
 
-    nav = NavigatorAgent(provider="deterministic")
+    nav = NavigatorAgent()
     assert not hasattr(nav, "_llm") and not hasattr(nav, "_chain")
     goal = {
         "goal_id": "G-NAV",
@@ -591,8 +604,6 @@ def test_react_supervisor_memory_and_dynamic_checklist() -> None:
     from backend.app.agent.planner_agent import ChecklistItem, PlannerMemory, SupervisorTurnDecision, TestStepPlan
 
     class _StubReactPlanner:
-        force_react = True
-
         def __init__(self) -> None:
             self.turns: list[dict[str, Any]] = []
 
@@ -676,8 +687,6 @@ def test_react_supervisor_dedup_blocks_loop() -> None:
     from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
 
     class _LoopingReactPlanner:
-        force_react = True
-
         def decide_next_turn(self, *, turn_number: int, **kwargs):
             return (
                 SupervisorTurnDecision(
@@ -730,6 +739,947 @@ def test_step_delta_flags_runtime_pageerror_and_5xx() -> None:
     assert delta["client_errors"] == []
 
 
+def test_duplicate_name_nth_coverage_and_locator() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    assert BrowserToolkit.element_coverage_key("button", "DETAILS") == "button:details"
+    assert BrowserToolkit.element_coverage_key("button", "DETAILS", 0) == "button:details"
+    assert BrowserToolkit.element_coverage_key("button", "DETAILS", 1) == "button:details#1"
+
+    state = {
+        "url": "https://site.test",
+        "title": "Cards",
+        "blocking_overlays": [],
+        "headings": [],
+        "visible_text": "",
+        "interactive_elements": [
+            {"role": "button", "name": "DETAILS", "nth": 0, "same_name_count": 2, "in_viewport": True},
+            {"role": "button", "name": "DETAILS", "nth": 1, "same_name_count": 2, "in_viewport": False},
+            {"role": "link", "name": "CONTACT", "nth": 0, "same_name_count": 1, "in_viewport": False},
+        ],
+    }
+    tested = {BrowserToolkit.element_coverage_key("button", "DETAILS", 0)}
+    rendered = BrowserToolkit.format_live_state_for_llm(state, tested_keys=tested)
+    assert "Coverage: 1/3 visible interactive elements tested" in rendered
+    assert "Untested Interactive Elements (2):" in rendered
+    assert 'name="DETAILS" nth=1 (UNTESTED)' in rendered
+    assert 'name="CONTACT" (UNTESTED)' in rendered
+    assert "Already Tested (1): button:DETAILS#0" in rendered
+    assert rendered.index("Untested Interactive Elements") < rendered.index("Already Tested")
+
+    class _FakeLoc:
+        def __init__(self, label: str, idx: int | None = None) -> None:
+            self.label = label
+            self.idx = idx
+
+        def count(self) -> int:
+            return 2
+
+        def nth(self, i: int):
+            return _FakeLoc(self.label, i)
+
+    class _FakePage:
+        def get_by_role(self, role: str, name: str | None = None, exact: bool = False):
+            return _FakeLoc(f"{role}:{name}:{exact}")
+
+    loc, disp = BrowserToolkit.build_playwright_locator(
+        _FakePage(),
+        strategy="role",
+        role="button",
+        name="DETAILS",
+        nth=1,
+    )
+    assert loc.idx == 1
+    assert disp == "getByRole('button', { name: \"DETAILS\" }).nth(1)"
+
+    class _NthPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Test first DETAILS card",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Cards", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="DETAILS", nth=0, description="Click card 1")],
+                    ),
+                    "test-model",
+                )
+            if turn_number == 2:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Test second DETAILS card",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="DETAILS", nth=1, description="Click card 2")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Both cards tested",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Cards", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    nav = _StubNavigator(
+        lambda state, calls: (
+            {
+                "scenario_id": "T1",
+                "overall_status": "passed",
+                "steps": [{"action": {"description": "DETAILS"}, "status": "passed", "dom_changed": False}],
+                "failures": [],
+            },
+            [],
+        )
+    )
+    graph = build_swarm_graph(
+        planner_agent=_NthPlanner(),
+        persona_agent=_StubPersona([{"persona_id": "P1", "name": "Explorer", "target_scenarios": []}]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out = graph.invoke({"target_url": "https://site.test", "max_turns": 6}, config={"recursion_limit": 80})
+    assert len(nav.calls) == 2
+    assert out["supervisor_phase"] == "done"
+
+
+def test_navigator_appends_steps_on_same_task_id() -> None:
+    from backend.app.agent.navigator_agent import NavigatorAgent, NavigationStepResult
+    from backend.app.browser.trace_manager import TraceManager
+
+    class _FakeCollector:
+        def build_failure_evidence(self, **kwargs):
+            raise AssertionError("Unexpected failure")
+
+    class _FakePage:
+        url = "https://site.test"
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.page = _FakePage()
+            self.trace_manager = TraceManager()
+            self.collector = _FakeCollector()
+
+        def ensure_no_blocking_overlay(self, goal_text: str = "") -> str | None:
+            return None
+
+        def observe(self, force_refresh: bool = False):
+            return ({"url": "https://site.test", "dom_excerpt": "<button>A</button>"}, "dom", False)
+
+        def execute_single_action(self, *, goal_id, goal_title, action, step_number, max_steps, goal_text, trace_id):
+            return (
+                NavigationStepResult(
+                    step_number=step_number,
+                    action=action,
+                    status="passed",
+                    duration_ms=5.0,
+                    current_url="https://site.test",
+                ),
+                None,
+            )
+
+    nav = NavigatorAgent()
+    session = _FakeSession()
+    turn1 = nav.run_node(
+        {
+            "target_url": "https://site.test",
+            "browser_session": session,
+            "current_goal": {
+                "goal_id": "T9",
+                "title": "Toggle Content",
+                "steps": [{"step_number": 1, "action": "click", "role": "button", "target_hint": "READ MORE", "description": "Expand"}],
+            },
+            "navigation_results": [],
+        }
+    )
+    turn2 = nav.run_node(
+        {
+            "target_url": "https://site.test",
+            "browser_session": session,
+            "current_goal": {
+                "goal_id": "T9",
+                "title": "Toggle Content",
+                "steps": [{"step_number": 1, "action": "click", "role": "button", "target_hint": "SHOW LESS", "description": "Collapse"}],
+            },
+            "navigation_results": turn1["navigation_results"],
+        }
+    )
+    assert len(turn2["navigation_results"]) == 1
+    steps = turn2["navigation_results"][0]["steps"]
+    assert [s["step_number"] for s in steps] == [1, 2]
+    assert [s["action"]["name"] for s in steps] == ["READ MORE", "SHOW LESS"]
+
+
+def test_supervisor_log_shows_planner_persona_instructing_navigator() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+    from backend.app.api.test_runs import TestRunCreateRequest
+    from backend.app.browser.trace_manager import get_stream_manager
+
+    assert TestRunCreateRequest().max_turns == 60
+    assert TestRunCreateRequest().max_duration_seconds == 600
+    assert TestRunCreateRequest(max_turns=250, max_duration_seconds=1800).max_turns == 250
+
+    stream_id = "test_supervisor_log_stream"
+    stream_mgr = get_stream_manager()
+    stream_mgr.init_stream(stream_id, target_url="https://site.test")
+
+    class _LogPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Need Power Reviewer persona",
+                        decision="request_persona",
+                        active_task_id="T1",
+                        persona_brief="Power Reviewer for nav check",
+                    ),
+                    "test-model",
+                )
+            if turn_number == 2:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Verify top nav links together",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Top Nav", status="in_progress")],
+                        actions=[
+                            TestStepPlan(step_number=1, action="click", role="link", target_hint="WORK", description="Open Work"),
+                            TestStepPlan(step_number=2, action="click", role="button", target_hint="DETAILS", nth=1, description="Open card 2"),
+                        ],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Top Nav", status="done")],
+                    completion_summary="All done",
+                ),
+                "test-model",
+            )
+
+    nav = _StubNavigator(
+        lambda state, calls: (
+            {
+                "scenario_id": "T1",
+                "overall_status": "passed",
+                "steps": [{"action": {"description": "ok"}, "status": "passed", "dom_changed": True}],
+                "failures": [],
+            },
+            [],
+        )
+    )
+    graph = build_swarm_graph(
+        planner_agent=_LogPlanner(),
+        persona_agent=_StubPersona([{"persona_id": "P1", "name": "Power Reviewer", "target_scenarios": ["T1"]}]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    graph.invoke({"target_url": "https://site.test", "stream_id": stream_id}, config={"recursion_limit": 120})
+
+    logs = (stream_mgr.get_state(stream_id) or {}).get("logs") or []
+    sup_logs = [entry["message"] for entry in logs if entry.get("agent") == "Planner Supervisor"]
+    assert any("(Persona: Power Reviewer) -> Navigator [T1: Top Nav]: Verify top nav links together | Plan (2):" in msg for msg in sup_logs)
+    assert any("[nth=1]" in msg for msg in sup_logs)
+    assert not any(
+        entry.get("agent") == "Navigator Agent" and "executing assigned goal" in entry.get("message", "")
+        for entry in logs
+    )
+    assert not any(
+        entry.get("agent") == "Navigator Agent" and "Finished T1: PASSED." in entry.get("message", "")
+        for entry in logs
+    )
+
+
+def test_disabled_and_loading_buttons_excluded_from_untested() -> None:
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    state = {
+        "url": "https://site.test/#contact",
+        "title": "Contact",
+        "blocking_overlays": [],
+        "headings": [],
+        "visible_text": "",
+        "interactive_elements": [
+            {"role": "button", "name": "SENDING...", "nth": 0, "same_name_count": 1, "disabled": False},
+            {"role": "button", "name": "Save", "nth": 0, "same_name_count": 1, "disabled": True},
+            {"role": "link", "name": "PROJECTS", "nth": 0, "same_name_count": 1, "disabled": False},
+        ],
+    }
+    rendered = BrowserToolkit.format_live_state_for_llm(state, tested_keys=set())
+    assert "Coverage: 0/1 visible interactive elements tested" in rendered
+    assert "Untested Interactive Elements (1):" in rendered
+    assert 'name="PROJECTS"' in rendered
+    untested_section = rendered.split("Disabled/Loading")[0]
+    assert "SENDING..." not in untested_section
+    assert '"Save"' not in untested_section
+    assert "Disabled/Loading (do not click): button:SENDING..., button:Save" in rendered
+
+
+def test_regex_healed_locator_parsing_and_triage_transient_guard() -> None:
+    import re
+    from backend.app.agent.navigator_agent import _parse_healed_locator_hint
+    from backend.app.agent.triage_agent import TriageAgent
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    strat, role, name = _parse_healed_locator_hint("getByRole('button', { name: /submit contact form/i })")
+    assert (strat, role, name) == ("role", "button", "/submit contact form/i")
+    assert _parse_healed_locator_hint("getByText(/hello world/i)") == ("text", None, "/hello world/i")
+
+    seen_args: dict[str, Any] = {}
+
+    class _FakePage:
+        def get_by_role(self, role: str, name=None, exact: bool = False):
+            seen_args["role"] = role
+            seen_args["name"] = name
+            seen_args["exact"] = exact
+            return object()
+
+    BrowserToolkit.build_playwright_locator(_FakePage(), strategy=strat, role=role, name=name)
+    assert seen_args["role"] == "button"
+    assert isinstance(seen_args["name"], re.Pattern)
+    assert seen_args["name"].search("Submit Contact Form")
+
+    diag = TriageAgent._check_environment_root_cause(
+        TriageAgent._coerce_evidence(
+            {
+                "failure_id": "T3-STEP-1",
+                "target_url": "https://site.test/#contact",
+                "failed_selector": "getByRole('button', { name: \"SENDING...\" })",
+                "action_description": "Click SENDING... button",
+                "error_message": "Locator.click: Timeout 9000ms exceeded.",
+            }
+        )
+    )
+    assert diag is not None
+    assert diag.category == "ASSERTION_FAILURE"
+    assert diag.needs_healing is False
+    assert diag.recommended_next_agent == "human_review"
+
+
+def test_md5_dom_sig_distinguishes_changes_on_same_long_url() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    long_url = "https://www.shazamalsaif.dev/#contact-section-very-long-url"
+    hashes = [f"{long_url}||title||overlay-a||els1", f"{long_url}||title||overlay-b||els2"]
+    call_idx = {"n": 0}
+
+    class _FakeSession:
+        def observe(self, force_refresh: bool = True):
+            idx = min(call_idx["n"], len(hashes) - 1)
+            return ({"url": long_url, "dom_hash": hashes[idx]}, "live dom", False)
+
+        def get_coverage_summary(self):
+            return {"total_discovered": 5, "total_tested": call_idx["n"], "untested_samples": []}
+
+    class _SameActionPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number <= 2:
+                return (
+                    SupervisorTurnDecision(
+                        thought=f"Action on dom state {turn_number}",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Dynamic", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="Toggle", description="Click Toggle")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Finished",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Dynamic", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    def _nav(state, calls):
+        call_idx["n"] += 1
+        return (
+            {
+                "scenario_id": "T1",
+                "overall_status": "passed",
+                "steps": [{"action": {"description": "Toggle"}, "status": "passed", "dom_changed": True}],
+                "failures": [],
+            },
+            [],
+        )
+
+    nav = _StubNavigator(_nav)
+    graph = build_swarm_graph(
+        planner_agent=_SameActionPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out = graph.invoke(
+        {"target_url": long_url, "browser_session": _FakeSession(), "max_turns": 6},
+        config={"recursion_limit": 80},
+    )
+    assert len(nav.calls) == 2
+    assert out["supervisor_phase"] == "done"
+
+
+def test_on_demand_persona_only_when_supervisor_requests() -> None:
+    from backend.app.agent.persona_agent import PersonaAgent
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+    from backend.app.browser.trace_manager import get_stream_manager
+
+    assert not hasattr(PersonaAgent, "_build_fallback_personas")
+    pa = PersonaAgent(provider="deterministic")
+    empty_suite = pa.generate_personas("https://portfolio.test", app_context="Portfolio contact form")
+    assert empty_suite.personas == []
+    assert empty_suite.generated_by == "none"
+
+    class _NavOnlyPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Click nav link without any persona",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Nav", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="link", target_hint="WORK", description="Open Work")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Nav", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    stream_id = "test_no_persona_stream"
+    stream_mgr = get_stream_manager()
+    stream_mgr.init_stream(stream_id, target_url="https://portfolio.test")
+    persona_stub = _StubPersona([{"persona_id": "P1", "name": "ShouldNotRun"}])
+    nav = _StubNavigator(
+        lambda state, calls: (
+            {
+                "scenario_id": "T1",
+                "overall_status": "passed",
+                "steps": [{"action": {"description": "Open Work"}, "status": "passed", "dom_changed": True}],
+                "failures": [],
+            },
+            [],
+        )
+    )
+    graph = build_swarm_graph(
+        planner_agent=_NavOnlyPlanner(),
+        persona_agent=persona_stub,
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    graph.invoke({"target_url": "https://portfolio.test", "stream_id": stream_id}, config={"recursion_limit": 80})
+    assert persona_stub.calls == 0
+    logs = (stream_mgr.get_state(stream_id) or {}).get("logs") or []
+    assert not any("(Persona:" in entry.get("message", "") for entry in logs)
+
+    captured_requests: list[str | None] = []
+
+    class _CapturingPersona:
+        def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
+            captured_requests.append(state.get("persona_request"))
+            return {
+                "personas": {"personas": [{"persona_id": "P-FORM", "name": "Visitor", "synthetic_data": {"name": "Sam"}}], "generated_by": "stub"},
+                "persona_request": None,
+                "current_agent": "persona",
+            }
+
+    class _FormPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Contact form visible",
+                        decision="request_persona",
+                        active_task_id="T1",
+                        persona_brief="Portfolio visitor filling YOUR NAME, YOUR EMAIL, MESSAGE",
+                    ),
+                    "test-model",
+                )
+            if turn_number == 2:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Fill contact form",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Contact form", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="fill", role="textbox", target_hint="YOUR NAME", input_value="Sam", description="Fill name")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Contact form", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    graph2 = build_swarm_graph(
+        planner_agent=_FormPlanner(),
+        persona_agent=_CapturingPersona(),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    graph2.invoke({"target_url": "https://portfolio.test"}, config={"recursion_limit": 80})
+    assert captured_requests == ["Portfolio visitor filling YOUR NAME, YOUR EMAIL, MESSAGE"]
+
+
+def test_label_fill_marks_textbox_coverage_tested() -> None:
+    from backend.app.browser.playwright_runner import BrowserSession
+
+    session = BrowserSession("https://site.test")
+    session.discovered_elements = {
+        "textbox:your name": "textbox: YOUR NAME",
+        "textbox:your email": "textbox: YOUR EMAIL",
+    }
+    session.record_tested_element(None, "YOUR NAME", None, action_type="fill")
+    assert "textbox:your name" in session.tested_elements
+    assert "textbox:your email" not in session.tested_elements
+
+
+def test_summarize_goal_result_keeps_tail_steps() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    def _run_with_step_count(step_count: int, last_desc: str) -> list[str]:
+        class _BatchPlanner:
+            def decide_next_turn(self, *, turn_number: int, **kwargs):
+                if turn_number == 1:
+                    return (
+                        SupervisorTurnDecision(
+                            thought="Run multi-step batch",
+                            decision="act",
+                            active_task_id="T1",
+                            checklist_updates=[ChecklistItem(id="T1", title="Batch", status="in_progress")],
+                            actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="Submit", description="Submit")],
+                        ),
+                        "test-model",
+                    )
+                return (
+                    SupervisorTurnDecision(
+                        thought="Done",
+                        decision="finish",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Batch", status="done")],
+                        completion_summary="Done",
+                    ),
+                    "test-model",
+                )
+
+        def _nav(state, calls):
+            steps = [
+                {"action": {"description": f"Step {i}"}, "status": "passed", "dom_changed": False}
+                for i in range(1, step_count)
+            ]
+            steps.append({"action": {"description": last_desc}, "status": "passed", "dom_changed": True})
+            return ({"scenario_id": "T1", "overall_status": "passed", "steps": steps, "failures": []}, [])
+
+        graph = build_swarm_graph(
+            planner_agent=_BatchPlanner(),
+            persona_agent=_StubPersona([]),
+            navigator_agent=_StubNavigator(_nav),
+            triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+            healing_agent=_StubHealing(),
+        )
+        out = graph.invoke({"target_url": "https://site.test", "max_turns": 4}, config={"recursion_limit": 80})
+        return list(out["planner_memory"]["action_log"])
+
+    log_5 = "\n".join(_run_with_step_count(5, "SEND MESSAGE"))
+    assert "SEND MESSAGE" in log_5
+    assert "omitted" not in log_5
+
+    log_16 = "\n".join(_run_with_step_count(16, "Step 16 Final Submit"))
+    assert "(+6 steps omitted)" in log_16
+    assert "Step 16 Final Submit" in log_16
+
+
+def test_failed_task_marked_failed_and_dedup_recovers_on_third_attempt() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    class _FailPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Attempt flaky step",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Contact Submit", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="Submit", description="Submit")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Wrap up after failure",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    fail_nav = _StubNavigator(
+        lambda state, calls: (
+            {"scenario_id": "T1", "overall_status": "failed", "failures": [{"failure_id": "F1"}]},
+            [{"failure_id": "F1"}],
+        )
+    )
+    graph_fail = build_swarm_graph(
+        planner_agent=_FailPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=fail_nav,
+        triage_agent=_StubTriage("ASSERTION_FAILURE", False),
+        healing_agent=_StubHealing(),
+    )
+    out_fail = graph_fail.invoke({"target_url": "https://site.test", "max_turns": 4}, config={"recursion_limit": 80})
+    t1_item = next(c for c in out_fail["planner_memory"]["checklist"] if c["id"] == "T1")
+    assert t1_item["status"] == "failed"
+
+    class _RecoverPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number in (1, 2, 3):
+                return (
+                    SupervisorTurnDecision(
+                        thought="Repeat action",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Explore", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="SameBtn", description="Click SameBtn")],
+                    ),
+                    "test-model",
+                )
+            if turn_number == 4:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Pivot to new button on 3rd dedup retry",
+                        decision="act",
+                        active_task_id="T2",
+                        checklist_updates=[ChecklistItem(id="T2", title="Chat", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="OpenChat", description="Click OpenChat")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T2",
+                    checklist_updates=[ChecklistItem(id="T2", title="Chat", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    rec_nav = _StubNavigator(
+        lambda state, calls: (
+            {
+                "scenario_id": state["current_goal"]["goal_id"],
+                "overall_status": "passed",
+                "steps": [{"action": {"description": "ok"}, "status": "passed", "dom_changed": False}],
+                "failures": [],
+            },
+            [],
+        )
+    )
+    graph_rec = build_swarm_graph(
+        planner_agent=_RecoverPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=rec_nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out_rec = graph_rec.invoke({"target_url": "https://site.test", "max_turns": 8}, config={"recursion_limit": 80})
+    assert [c["goal_id"] for c in rec_nav.calls] == ["T1", "T2"]
+    assert out_rec["supervisor_phase"] == "done"
+
+
+def test_floating_widget_prioritized_and_overlay_guard_allows_chat() -> None:
+    from backend.app.browser.browser_tools import BrowserToolkit
+    from backend.app.browser.playwright_runner import BrowserSession
+
+    els = [
+        {"role": "link", "name": f"Link {i}", "nth": 0, "same_name_count": 1, "is_fixed": False}
+        for i in range(80)
+    ]
+    els.append({"role": "button", "name": "Chat Assistant", "nth": 0, "same_name_count": 1, "is_fixed": True})
+    state = {
+        "url": "https://site.test",
+        "title": "Portfolio",
+        "blocking_overlays": [],
+        "headings": [],
+        "visible_text": "Message sent!",
+        "interactive_elements": els,
+    }
+    rendered = BrowserToolkit.format_live_state_for_llm(state, tested_keys=set())
+    assert 'name="Chat Assistant" (UNTESTED, floating)' in rendered
+    assert "Visible Viewport & Status Text: Message sent!" in rendered
+    assert rendered.index("Chat Assistant") < rendered.index("Link 0")
+
+    actions_called: list[str] = []
+
+    class _FakeKeyboard:
+        def press(self, key: str) -> None:
+            actions_called.append(f"press:{key}")
+
+    class _FakeDialogPage:
+        url = "https://site.test"
+        keyboard = _FakeKeyboard()
+
+        def evaluate(self, script, *args):
+            return {
+                "url": "https://site.test",
+                "title": "Portfolio",
+                "blocking_overlays": [{"selector": '[role="dialog"]', "tag": "div", "id": "", "role": "dialog", "is_intro": False, "text": "AI Chat"}],
+                "interactive_elements": [],
+                "headings": [],
+                "visible_text": "AI Chat",
+                "dom_excerpt": "",
+                "dom_hash": "h1",
+            }
+
+        def get_by_role(self, *args, **kwargs):
+            actions_called.append("get_by_role")
+            raise AssertionError("Should not attempt to close chat dialog")
+
+    session = BrowserSession("https://site.test", injected_page=_FakeDialogPage())
+    session.page = _FakeDialogPage()
+    assert session.ensure_no_blocking_overlay(goal_text="Test AI chatbot") is None
+    assert actions_called == []
+
+
+def test_reused_task_id_does_not_leak_retry_state_or_skip_triage() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    class _ReuseT4Planner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            if turn_number <= 3:
+                return (
+                    SupervisorTurnDecision(
+                        thought=f"Turn {turn_number} reusing T4",
+                        decision="act",
+                        active_task_id="T4",
+                        checklist_updates=[ChecklistItem(id="T4", title="Widget", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint=f"Btn{turn_number}", description=f"Click Btn{turn_number}")],
+                    ),
+                    "test-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T4",
+                    checklist_updates=[ChecklistItem(id="T4", title="Widget", status="done")],
+                    completion_summary="Done",
+                ),
+                "test-model",
+            )
+
+    def _nav_handler(state, calls):
+        n = len(calls)
+        if n == 1:
+            return (
+                {"scenario_id": "T4", "overall_status": "failed", "failures": [{"failure_id": "F1", "failed_selector": "#sel-a", "step_number": 1}]},
+                [{"failure_id": "F1", "failed_selector": "#sel-a", "step_number": 1}],
+            )
+        if n in (2, 3):
+            return ({"scenario_id": "T4", "overall_status": "passed", "failures": []}, [])
+        return (
+            {"scenario_id": "T4", "overall_status": "failed", "failures": [{"failure_id": "F2", "failed_selector": "#sel-b", "step_number": 1}]},
+            [{"failure_id": "F2", "failed_selector": "#sel-b", "step_number": 1}],
+        )
+
+    nav = _StubNavigator(_nav_handler)
+    triage = _StubTriage("SELECTOR_DRIFT", True)
+    healing = _StubHealing("getByRole('button', { name: /retry/i })")
+    graph = build_swarm_graph(
+        planner_agent=_ReuseT4Planner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=triage,
+        healing_agent=healing,
+    )
+    out = graph.invoke({"target_url": "https://site.test", "max_turns": 8}, config={"recursion_limit": 120})
+    assert triage.calls == 2
+    assert healing.calls == 2
+    verified = [h for h in out["supervisor_history"] if h == "supervisor:verified_heal:T4"]
+    assert len(verified) == 1
+
+
+def test_multistep_healed_retry_targets_failed_step_with_regex() -> None:
+    from backend.app.agent.navigator_agent import NavigatorAgent, NavigationStepResult
+    from backend.app.browser.trace_manager import TraceManager
+
+    executed: list[tuple[int, str | None, str | None]] = []
+
+    class _FakeCollector:
+        def build_failure_evidence(self, **kwargs):
+            raise AssertionError("Unexpected failure")
+
+    class _FakePage:
+        url = "https://site.test"
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.page = _FakePage()
+            self.trace_manager = TraceManager()
+            self.collector = _FakeCollector()
+
+        def ensure_no_blocking_overlay(self, goal_text: str = "") -> str | None:
+            return None
+
+        def observe(self, force_refresh: bool = False):
+            return ({"url": "https://site.test", "dom_excerpt": "<button>Dismiss</button>"}, "dom", False)
+
+        def execute_single_action(self, *, goal_id, goal_title, action, step_number, max_steps, goal_text, trace_id):
+            executed.append((step_number, action.role, action.name))
+            return (
+                NavigationStepResult(
+                    step_number=step_number,
+                    action=action,
+                    status="passed",
+                    duration_ms=5.0,
+                    current_url="https://site.test",
+                ),
+                None,
+            )
+
+    nav = NavigatorAgent()
+    goal = {
+        "goal_id": "T5",
+        "title": "Dismiss banner",
+        "steps": [
+            {"step_number": 1, "action": "fill", "locator_strategy": "label", "target_hint": "Name", "input_value": "Sam"},
+            {"step_number": 2, "action": "fill", "locator_strategy": "label", "target_hint": "Email", "input_value": "s@test.dev"},
+            {"step_number": 3, "action": "click", "locator_strategy": "role", "role": "button", "target_hint": "Dismiss message"},
+            {"step_number": 4, "action": "click", "locator_strategy": "role", "role": "link", "target_hint": "Next"},
+        ],
+    }
+    res = nav.execute_goal(
+        target_url="https://site.test",
+        goal=goal,
+        browser_session=_FakeSession(),  # type: ignore[arg-type]
+        healed_locator_hint="getByRole('button', { name: /dismiss/i })",
+        failed_step_number=3,
+    )
+    assert res.overall_status == "passed"
+    assert executed == [
+        (3, "button", "/dismiss/i"),
+        (4, "link", "Next"),
+    ]
+
+
+def test_active_modal_scopes_dom_and_preserves_tail_sections() -> None:
+    from backend.app.agent.planner_agent import PlannerAgent
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    els = [
+        {"role": "button", "name": f"Background {i}", "nth": 0, "same_name_count": 1, "in_modal": False}
+        for i in range(120)
+    ]
+    els.append({"role": "button", "name": "Previous benchmark screenshot", "nth": 0, "same_name_count": 1, "in_modal": True})
+    els.append({"role": "button", "name": "Close benchmark viewer", "nth": 0, "same_name_count": 1, "in_modal": True})
+    state = {
+        "url": "https://site.test",
+        "title": "Portfolio",
+        "blocking_overlays": [{"selector": "#benchmark-modal", "text": "Benchmark chart"}],
+        "active_modal_selector": "#benchmark-modal",
+        "headings": [],
+        "visible_text": "Benchmark loaded cleanly",
+        "interactive_elements": els,
+    }
+    rendered = BrowserToolkit.format_live_state_for_llm(state, tested_keys={"button:background 0"})
+    assert "ACTIVE MODAL (#benchmark-modal):" in rendered
+    assert 'name="Previous benchmark screenshot"' in rendered
+    assert 'name="Close benchmark viewer"' in rendered
+    assert "Background 1" not in rendered.split("Already Tested")[0]
+    assert "Already Tested (1): button:Background 0" in rendered
+
+    long_dom = (
+        "URL: https://site.test\nUntested Interactive Elements (200):\n"
+        + "\n".join(f"- [{i}] role=button name=\"Item {i} padding description\"" for i in range(600))
+        + "\nAlready Tested (2): button:SEND MESSAGE, textbox:YOUR NAME"
+        + "\nVisible Viewport & Status Text: Thanks for reaching out!"
+    )
+    fitted = PlannerAgent._fit_live_dom(long_dom, limit=4000)
+    assert len(fitted) <= 4000
+    assert "Already Tested (2): button:SEND MESSAGE, textbox:YOUR NAME" in fitted
+    assert "Visible Viewport & Status Text: Thanks for reaching out!" in fitted
+
+
+def test_stop_request_and_duration_ceiling_halt_swarm_cleanly() -> None:
+    import time
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+    from backend.app.browser.trace_manager import get_stream_manager
+
+    class _EndlessPlanner:
+        def decide_next_turn(self, *, turn_number: int, **kwargs):
+            return (
+                SupervisorTurnDecision(
+                    thought="Keep going",
+                    decision="act",
+                    active_task_id=f"T{turn_number}",
+                    checklist_updates=[ChecklistItem(id=f"T{turn_number}", title=f"Task {turn_number}", status="in_progress")],
+                    actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint=f"Btn{turn_number}")],
+                ),
+                "test-model",
+            )
+
+    nav = _StubNavigator(lambda state, calls: ({"scenario_id": state["current_goal"]["goal_id"], "overall_status": "passed", "failures": []}, []))
+    stream_id = "test_stop_stream_clean"
+    stream_mgr = get_stream_manager()
+    stream_mgr.init_stream(stream_id, target_url="https://site.test")
+    assert stream_mgr.request_stop(stream_id) is True
+
+    graph = build_swarm_graph(
+        planner_agent=_EndlessPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out_stop = graph.invoke({"target_url": "https://site.test", "stream_id": stream_id, "max_turns": 60}, config={"recursion_limit": 120})
+    assert out_stop["supervisor_phase"] == "done"
+    assert len(nav.calls) == 0
+    assert any("Stopped by user request" in e.get("message", "") for e in (stream_mgr.get_state(stream_id) or {}).get("logs") or [])
+
+    out_dur = graph.invoke(
+        {"target_url": "https://site.test", "max_turns": 60, "max_duration_seconds": 1, "run_started_at": time.monotonic() - 5},
+        config={"recursion_limit": 120},
+    )
+    assert out_dur["supervisor_phase"] == "done"
+    assert len(nav.calls) == 0
+
+
 if __name__ == "__main__":
     test_closed_loop_healing_and_persona_assignment()
     test_real_bug_skips_healing_and_retry()
@@ -745,4 +1695,19 @@ if __name__ == "__main__":
     test_react_supervisor_memory_and_dynamic_checklist()
     test_react_supervisor_dedup_blocks_loop()
     test_step_delta_flags_runtime_pageerror_and_5xx()
-    print("OK: 14/14 supervisor swarm tests passed")
+    test_duplicate_name_nth_coverage_and_locator()
+    test_navigator_appends_steps_on_same_task_id()
+    test_supervisor_log_shows_planner_persona_instructing_navigator()
+    test_disabled_and_loading_buttons_excluded_from_untested()
+    test_regex_healed_locator_parsing_and_triage_transient_guard()
+    test_md5_dom_sig_distinguishes_changes_on_same_long_url()
+    test_on_demand_persona_only_when_supervisor_requests()
+    test_label_fill_marks_textbox_coverage_tested()
+    test_summarize_goal_result_keeps_tail_steps()
+    test_failed_task_marked_failed_and_dedup_recovers_on_third_attempt()
+    test_floating_widget_prioritized_and_overlay_guard_allows_chat()
+    test_reused_task_id_does_not_leak_retry_state_or_skip_triage()
+    test_multistep_healed_retry_targets_failed_step_with_regex()
+    test_active_modal_scopes_dom_and_preserves_tail_sections()
+    test_stop_request_and_duration_ceiling_halt_swarm_cleanly()
+    print("OK: 29/29 supervisor swarm tests passed")

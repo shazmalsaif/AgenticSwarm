@@ -41,7 +41,8 @@ class TestRunCreateRequest(BaseModel):
     dom_snapshot: Optional[str] = Field(None, description="Optional HTML snapshot for navigation and ARIA healing")
     objectives: list[str] = Field(default_factory=list, description="Explicit QA objectives")
     persona_count: int = Field(3, ge=1, le=8, description="Number of synthetic QA personas")
-    max_turns: int = Field(15, ge=1, le=30, description="Max ReAct Supervisor reasoning turns")
+    max_turns: int = Field(60, ge=1, le=250, description="Max ReAct Supervisor reasoning turns")
+    max_duration_seconds: int = Field(600, ge=30, le=1800, description="Max wall-clock duration safety ceiling in seconds")
     raw_failures: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Optional captured runtime failures to triage and heal during this run",
@@ -172,6 +173,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         "objectives": list(payload.objectives),
         "persona_count": payload.persona_count,
         "max_turns": payload.max_turns,
+        "max_duration_seconds": payload.max_duration_seconds,
         "use_live_browser": payload.use_live_browser,
         "record_traces": payload.record_traces,
         "max_heal_retries_per_goal": 1,
@@ -225,7 +227,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
 
         initial_state["dom_summary"] = dom_summary or dom_snapshot
         initial_state["dom_snapshot"] = dom_snapshot or dom_summary
-        final_state = swarm.invoke(initial_state, config={"recursion_limit": 120})
+        final_state = swarm.invoke(initial_state, config={"recursion_limit": max(300, payload.max_turns * 6)})
     except Exception:
         if payload.stream_id:
             stream_mgr.complete_stream(
@@ -341,6 +343,13 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
 def get_available_models() -> dict[str, Any]:
     """Return selectable LLM providers and models along with API key readiness."""
     return list_available_models()
+
+
+@router.post("/stop/{stream_id}", summary="Stop Active AgentSwarm Stream")
+def stop_test_run_stream(stream_id: str) -> dict[str, Any]:
+    """Signal a running background swarm stream to wrap up cleanly before its next turn."""
+    stopped = get_stream_manager().request_stop(stream_id)
+    return {"stream_id": stream_id, "stop_requested": stopped}
 
 
 @router.get("/stream-state/{stream_id}", summary="Get Live Stream State")

@@ -343,6 +343,7 @@ export const API_ROUTES = {
   healLocator: '/api/test-runs/heal-locator',
   stream: (streamId: string) => `/api/test-runs/stream/${encodeURIComponent(streamId)}`,
   streamState: (streamId: string) => `/api/test-runs/stream-state/${encodeURIComponent(streamId)}`,
+  stopStream: (streamId: string) => `/api/test-runs/stop/${encodeURIComponent(streamId)}`,
   findings: '/api/findings',
   repositories: '/api/repositories',
   repositoryIndex: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/index`,

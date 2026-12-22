@@ -431,8 +431,9 @@ def _build_compact_schema_hint(schema: type[BaseModel]) -> str:
         return json.dumps(
             {
                 "thought": "<concise reasoning from live DOM, PlannerMemory checklist, and latest observation>",
-                "decision": "act | finish",
+                "decision": "act | request_persona | finish",
                 "active_task_id": "<checklist item id, e.g. T1>",
+                "persona_brief": "<required ONLY when decision is request_persona; concise description of visible form/workflow needing synthetic data>",
                 "checklist_updates": [
                     {
                         "id": "T1",
@@ -445,10 +446,11 @@ def _build_compact_schema_hint(schema: type[BaseModel]) -> str:
                     {
                         "step_number": 1,
                         "action": "click | fill | press | select | scroll | assert_visible | wait",
-                        "description": "<concise intent>",
+                        "description": "<concise intent; batch 1-6 cohesive actions on the current view>",
                         "locator_strategy": "role | label | placeholder | text | testid",
                         "role": "button | link | textbox | tab | checkbox | combobox | heading",
                         "target_hint": "<exact visible element name from live DOM>",
+                        "nth": "Optional 0-based integer when multiple visible elements share the same name (shown as nth=0, nth=1 in live DOM), else null",
                         "input_value": None,
                         "expected_outcome": "<observable UI or DOM change expected>",
                     }
@@ -608,6 +610,12 @@ def _normalize_step_plan_list(raw_steps: Any, max_items: int = 6) -> list[dict[s
         if val_raw is None:
             val_raw = raw_s.get("value")
         val_str = str(val_raw) if val_raw is not None and str(val_raw) != "" else None
+        raw_nth = raw_s.get("nth")
+        nth_val: Optional[int] = None
+        if isinstance(raw_nth, int) and not isinstance(raw_nth, bool) and raw_nth >= 0:
+            nth_val = raw_nth
+        elif isinstance(raw_nth, str) and raw_nth.strip().isdigit():
+            nth_val = int(raw_nth.strip())
         desc_str = str(raw_s.get("description") or "").strip() or f"{act_raw} {target_str or val_str or ''}".strip()
         norm_steps.append(
             {
@@ -617,6 +625,7 @@ def _normalize_step_plan_list(raw_steps: Any, max_items: int = 6) -> list[dict[s
                 "locator_strategy": strat_raw,
                 "role": role_raw,
                 "target_hint": target_str,
+                "nth": nth_val,
                 "input_value": val_str,
                 "expected_outcome": str(raw_s.get("expected_outcome") or "").strip(),
             }
@@ -636,13 +645,18 @@ def _coerce_structured_payload(schema: type[BaseModel], parsed: Any) -> Any:
             ("turn", "turn_decision", "decision_result", "supervisor_decision", "result", "data", "output"),
         )
         raw_dec = str(data.get("decision") or data.get("status") or "act").strip().lower()
-        decision = "finish" if raw_dec in ("finish", "done", "complete", "completed", "stop") else "act"
+        if raw_dec in ("finish", "done", "complete", "completed", "stop"):
+            decision = "finish"
+        elif raw_dec in ("request_persona", "persona", "need_persona", "create_persona"):
+            decision = "request_persona"
+        else:
+            decision = "act"
 
         allowed_statuses = {"pending", "in_progress", "done", "failed", "blocked"}
         norm_updates: list[dict[str, Any]] = []
         raw_updates = data.get("checklist_updates") or data.get("checklist") or []
         if isinstance(raw_updates, list):
-            for idx, item in enumerate(raw_updates[:12], start=1):
+            for idx, item in enumerate(raw_updates[:20], start=1):
                 if not isinstance(item, dict):
                     continue
                 status_raw = str(item.get("status") or "pending").strip().lower()
@@ -658,13 +672,14 @@ def _coerce_structured_payload(schema: type[BaseModel], parsed: Any) -> Any:
                     }
                 )
 
-        actions = _normalize_step_plan_list(data.get("actions") or data.get("steps"), max_items=4)
+        actions = _normalize_step_plan_list(data.get("actions") or data.get("steps"), max_items=6)
         if decision == "act" and not actions:
             raise ValueError("SupervisorTurnDecision with decision='act' must include at least 1 action.")
         return {
             "thought": str(data.get("thought") or data.get("reasoning") or "").strip(),
             "decision": decision,
             "active_task_id": str(data.get("active_task_id") or data.get("task_id") or "T1").strip() or "T1",
+            "persona_brief": str(data.get("persona_brief") or data.get("persona_request") or "").strip(),
             "checklist_updates": norm_updates,
             "actions": actions,
             "completion_summary": str(data.get("completion_summary") or data.get("summary") or "").strip(),

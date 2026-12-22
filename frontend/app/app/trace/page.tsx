@@ -17,6 +17,7 @@ import {
   getTestRunStreamUrl,
   listTestRuns,
   resolveMediaUrl,
+  stopTestRunStream,
 } from '@/lib/api';
 import { TRACE_STEPS } from '@/lib/demo-data';
 import type { TestRunResponse } from '@/lib/types';
@@ -179,6 +180,13 @@ function TraceStudioContent() {
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const stopDialogRef = useRef<HTMLDialogElement | null>(null);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    if (traceTab === 'network' && sseStatus === 'streaming' && logPreRef.current) {
+      logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
+    }
+  }, [sseStatus, streamLogs.length, traceTab]);
 
   const sessionOptions = useMemo(() => {
     const map = new Map<string, { id: string; url: string; label?: string }>();
@@ -459,7 +467,7 @@ function TraceStudioContent() {
             `Scenario: ${frame.scenario_title ?? frame.scenario_id ?? 'Live Run'}`,
             `Step ${frame.step_number ?? idx + 1}: ${actionType} -> ${status.toUpperCase()} (${duration})`,
             frame.error_message ? `Error: ${frame.error_message}` : '',
-            ...streamLogs.slice(-6),
+            ...streamLogs.slice(-120),
           ]
             .filter(Boolean)
             .join('\n'),
@@ -568,13 +576,20 @@ function TraceStudioContent() {
 
   const handleConfirmStop = () => {
     setTracePlaying(false);
+    if (paramStreamId && dataMode === 'live') {
+      stopTestRunStream(paramStreamId, apiUrl).catch(() => {});
+    }
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
       setSseStatus('paused');
     }
     setStopDialogOpen(false);
-    showToast('Swarm session paused cleanly');
+    showToast(
+      paramStreamId && dataMode === 'live'
+        ? 'Stop requested — wrapping up swarm session cleanly'
+        : 'Swarm session paused cleanly',
+    );
   };
 
   const sseBadge = useMemo(() => {
@@ -952,7 +967,7 @@ function TraceStudioContent() {
           )}
         </div>
 
-        <div className="panel" style={{ display: 'flex', flexDirection: 'column' }}>
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
           <div className="tab-strip" role="tablist" aria-label="Trace inspector tabs">
             <button
               type="button"
@@ -983,13 +998,17 @@ function TraceStudioContent() {
             </button>
           </div>
           <pre
+            ref={logPreRef}
             className="code-pre"
             translate="no"
             style={{
               background: 'var(--code-bg)',
               borderRadius: 'var(--r-sm)',
               border: '1px solid var(--border)',
-              flex: 1,
+              height: '440px',
+              maxHeight: '440px',
+              overflowY: 'auto',
+              overflowX: 'auto',
               padding: '12px',
               fontSize: '12px',
               whiteSpace: 'pre-wrap',

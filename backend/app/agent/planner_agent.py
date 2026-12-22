@@ -21,6 +21,7 @@ class TestStepPlan(BaseModel):
     locator_strategy: Literal["role", "label", "placeholder", "text", "testid"] = "role"
     role: Optional[str] = None
     target_hint: Optional[str] = None
+    nth: Optional[int] = Field(None, ge=0)
     input_value: Optional[str] = None
     expected_outcome: str = ""
 
@@ -56,7 +57,7 @@ class PlannerMemory(BaseModel):
                     status=upd.status,
                     result_note=(upd.result_note or existing.result_note).strip(),
                 )
-            elif len(self.checklist) < 12:
+            elif len(self.checklist) < 100:
                 self.checklist.append(
                     ChecklistItem(
                         id=tid,
@@ -71,8 +72,8 @@ class PlannerMemory(BaseModel):
         clean = (entry or "").strip()
         if clean:
             self.action_log.append(clean)
-            if len(self.action_log) > 20:
-                self.action_log = self.action_log[-20:]
+            if len(self.action_log) > 100:
+                self.action_log = self.action_log[-100:]
 
     def to_prompt_text(self) -> str:
         lines: list[str] = []
@@ -85,11 +86,11 @@ class PlannerMemory(BaseModel):
             lines.append("Checklist: (empty — create initial E2E tasks covering major visible interactive areas)")
         if self.action_log:
             lines.append("Recent Outcomes:")
-            for entry in self.action_log[-10:]:
+            for entry in self.action_log[-25:]:
                 lines.append(f"- {entry}")
         if self.discovered_issues:
             lines.append("Discovered Issues:")
-            for issue in self.discovered_issues[-6:]:
+            for issue in self.discovered_issues[-12:]:
                 lines.append(f"- {issue}")
         return "\n".join(lines)
 
@@ -135,8 +136,9 @@ class SupervisorTurnDecision(BaseModel):
     """Single ReAct turn decision emitted by PlannerSupervisor with working memory updates."""
 
     thought: str = ""
-    decision: Literal["act", "finish"] = "act"
+    decision: Literal["act", "request_persona", "finish"] = "act"
     active_task_id: str = "T1"
+    persona_brief: str = ""
     checklist_updates: list[ChecklistItem] = Field(default_factory=list)
     actions: list[TestStepPlan] = Field(default_factory=list)
     completion_summary: str = ""
@@ -153,22 +155,35 @@ class PlannerAgent:
 
     SUPERVISOR_REACT_PROMPT = (
         "You are the Lead QA Planner Supervisor operating a single-brain ReAct loop with working memory.\n"
-        "On each turn you inspect the live DOM (tagged [TESTED]/[UNTESTED]), your temporary PlannerMemory "
-        "checklist and recent outcomes, and the latest observation. You update the checklist AND instruct "
-        "NavigatorAgent to execute 1 to 4 concrete accessible Playwright actions (Navigator has NO LLM).\n\n"
+        "On each turn you inspect the live DOM (untested elements listed first, already-tested summarized), your "
+        "temporary PlannerMemory checklist and recent outcomes, and the latest observation. You update the checklist "
+        "AND instruct NavigatorAgent to execute 1 to 6 concrete accessible Playwright actions (Navigator has NO LLM).\n\n"
         "Rules:\n"
         "1. Maintain `checklist` via `checklist_updates`: on turn 1 create concise E2E tasks covering all major "
         "interactive areas visible on the page. Update statuses (`in_progress`, `done`, `failed`, `blocked`) with "
-        "real observed outcomes in `result_note`. Dynamically add NEW tasks whenever a click opens a modal, tab set, "
-        "drawer, or new route.\n"
-        "2. Dispatch 1 exploratory action for view-changing controls (opening a modal, route, menu, or dialog), "
-        "OR 2 to 4 cohesive actions for a visible flow (e.g., filling visible form inputs + submitting).\n"
+        "real observed outcomes in `result_note`. Dynamically add NEW tasks with NEW IDs (e.g. T6, T7, ...) whenever "
+        "a click opens a modal, tab set, drawer, or new route — NEVER reuse an unrelated failed task ID.\n"
+        "2. Batch 2 to 6 cohesive actions whenever controls are already visible in the current view (e.g., clicking "
+        "multiple nav/tab/filter controls in sequence, filling all form inputs + submitting). Dispatch 1 exploratory "
+        "action ONLY when a click opens a modal, dialog, drawer, or route whose inner controls are not visible yet.\n"
         "3. Target `[UNTESTED]` interactive elements using accessible locators only (`role`, `label`, `placeholder`, "
         "`text`, `testid`) and exact visible names copied verbatim from Live Visible Page State. NEVER invent CSS "
-        "selectors or controls not currently visible.\n"
-        "4. NEVER repeat an action already executed on an unchanged DOM. After verifying an open modal/dialog, close it "
-        "(click its close button or `press` `Escape`) before testing other sections.\n"
-        "5. Use synthetic QA test inputs for forms (prefer Persona Hints when present).\n"
+        "selectors or controls not currently visible. When duplicate-name elements show `nth=0`, `nth=1`, etc., pass "
+        "`nth` to test distinct items instead of clicking the first one repeatedly.\n"
+        "4. Skip low-value toggle-back clicks (such as clicking `SHOW LESS` right after `READ MORE`) unless verifying "
+        "state reset or closing a blocking modal/dialog. NEVER click `disabled` or transient loading buttons "
+        "(`SENDING...`, `LOADING...`, `SUBMITTING...`); after a form submit passes, verify the post-submit UI and "
+        "move to remaining `[UNTESTED]` areas. NEVER invent wait/assert_visible steps for guessed toast text not "
+        "present in the DOM (e.g. 'Message sent successfully!'); click submit and inspect Visible Viewport & Status "
+        "Text on the next turn. Once a task is done or failed, immediately pivot to remaining [UNTESTED] controls or "
+        "floating widgets instead of re-filling the same form. NEVER re-fill or re-submit a form whose submit button "
+        "already appears in `Already Tested`. When `ACTIVE MODAL` is shown, interact ONLY with controls inside the modal "
+        "or close it before clicking background page elements. NEVER repeat an action already executed on an unchanged DOM. "
+        "After verifying an open modal/dialog, close it (click its close button or `press` `Escape`) before testing other sections.\n"
+        "5. On-demand Personas: `PersonaAgent` is called ONLY when needed. Do NOT request personas for navigation, "
+        "theme toggles, accordions, or modals without user-input forms. Emit `decision='request_persona'` with a "
+        "concise `persona_brief` (naming the visible form/fields) ONLY when a visible form, login, search, or user "
+        "workflow needs synthetic persona data and no suitable persona is listed under `Personas / Synthetic Data`.\n"
         "6. Set `decision='finish'` with a concise `completion_summary` ONLY when checklist tasks are done/failed/blocked "
         "and no high-value `[UNTESTED]` controls remain (or remaining turns are exhausted)."
     )
@@ -203,7 +218,7 @@ class PlannerAgent:
                     "Working Memory (PlannerMemory):\n{memory_text}\n\n"
                     "Latest Observation:\n{last_observation}\n\n"
                     "Live Visible Page State:\n{live_dom}\n\n"
-                    "Update the checklist and choose the next 1-4 concrete accessible actions (or finish).",
+                    "Update the checklist and choose the next 1-6 concrete accessible actions (or finish).",
                 ),
             ]
         )
@@ -212,6 +227,27 @@ class PlannerAgent:
             if self._llm
             else None
         )
+
+    @staticmethod
+    def _fit_live_dom(live_dom: str, limit: int = 20000) -> str:
+        """Fit live DOM text within budget while preserving tail sections (Already Tested / Viewport Status)."""
+        text = live_dom or "No live DOM available"
+        if len(text) <= limit:
+            return text
+        tail_idx = -1
+        for marker in ("\nAlready Tested (", "\nDisabled/Loading (", "\nVisible Viewport & Status Text:"):
+            pos = text.find(marker)
+            if pos != -1:
+                tail_idx = pos
+                break
+        if tail_idx == -1:
+            return text[:limit]
+        tail = text[tail_idx:]
+        marker_note = "\n... (middle untested elements truncated to preserve coverage memory) ...\n"
+        head_budget = limit - len(tail) - len(marker_note)
+        if head_budget <= 500:
+            return (text[:500] + marker_note + tail)[-limit:]
+        return text[:head_budget] + marker_note + tail
 
     def decide_next_turn(
         self,
@@ -247,11 +283,12 @@ class PlannerAgent:
             "turn_number": turn_number,
             "max_turns": max_turns,
             "objectives_text": objectives_text,
-            "personas_summary": personas_summary or "Methodical QA Explorer (use synthetic data)",
+            "personas_summary": personas_summary
+            or "None created yet (call decision='request_persona' ONLY if a visible form/workflow needs synthetic persona data)",
             "coverage_text": coverage_text,
             "memory_text": memory.to_prompt_text(),
             "last_observation": last_observation or "Initial page load after pre-flight.",
-            "live_dom": (live_dom or "No live DOM available")[:6000],
+            "live_dom": self._fit_live_dom(live_dom, limit=20000),
         }
         raw, resolved_model = invoke_with_model_fallback(
             self._react_prompt,
@@ -290,7 +327,7 @@ class PlannerAgent:
             live_dom=dom_summary or "No live DOM available",
             coverage_summary={"total_discovered": 0, "total_tested": 0, "untested_samples": []},
             turn_number=1,
-            max_turns=15,
+            max_turns=60,
             last_observation="Initial plan preview requested.",
         )
         if decision.checklist_updates:

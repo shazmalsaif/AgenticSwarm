@@ -14,21 +14,38 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_TRANSIENT_LOADING_RE = re.compile(
+    r"^(sending|loading|submitting|saving|processing|please\s+wait|working)\b",
+    re.I,
+)
+
 _FINGERPRINT_HELPER_JS = """
 const computeFp = (url, title, overlays, els, visText) => {
   const ovSig = overlays.map(o => o.selector + ':' + (o.is_intro ? '1' : '0')).join('|');
-  const elSig = els.slice(0, 30).map(e => e.role + ':' + e.name + ':' + (e.disabled ? 'D' : 'E') + ':' + (e.expanded || '') + ':' + (e.selected || '')).join('|');
-  return [url, title, ovSig, String(els.length), elSig, visText.slice(0, 300)].join('||');
+  const elSig = els.map(e => e.role + ':' + e.name + ':' + (e.disabled ? 'D' : 'E') + ':' + (e.expanded || '') + ':' + (e.selected || '')).join('|');
+  return [url, title, ovSig, String(els.length), elSig, visText.slice(0, 600)].join('||');
 };
 """
 
 _INTERACTIVE_COLLECT_JS = """
+const vw = window.innerWidth || 1280;
+const vh = window.innerHeight || 720;
+
 const isVisible = (el) => {
   if (!el || !el.isConnected) return false;
+  const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+  if (/\\b(skip-link|skip-to-content|sr-only|visually-hidden)\\b/.test(cls)) return false;
   const cs = window.getComputedStyle(el);
   if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+  if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || (cs.clipPath && /inset\\((50|100)%/.test(cs.clipPath))) return false;
   const rect = el.getBoundingClientRect();
-  return rect.width > 1 && rect.height > 1;
+  if (rect.width <= 1 || rect.height <= 1) return false;
+  if (cs.position === 'fixed') {
+    if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) return false;
+  } else {
+    if (rect.right + window.scrollX <= 0 || rect.bottom + window.scrollY <= 0) return false;
+  }
+  return true;
 };
 
 const getAccessibleName = (el) => {
@@ -79,9 +96,6 @@ const inferRole = (el) => {
   return 'button';
 };
 
-const vw = window.innerWidth || 1280;
-const vh = window.innerHeight || 720;
-
 const collectOverlays = () => {
   const found = [];
   const seen = new Set();
@@ -127,13 +141,25 @@ const collectOverlays = () => {
 };
 
 const overlays = collectOverlays();
+let activeModal = null;
+for (const m of document.querySelectorAll('[role="dialog"], [aria-modal="true"]')) {
+  if (m.id === 'agentswarm-live-highlight' || !isVisible(m)) continue;
+  if (window.getComputedStyle(m).pointerEvents === 'none') continue;
+  activeModal = m;
+}
+const activeModalSelector = activeModal ? (activeModal.id ? '#' + activeModal.id : '[role="dialog"]') : '';
 const rawEls = Array.from(document.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="textbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="switch"], [role="menuitem"]'));
 const els = [];
+const occCounts = Object.create(null);
 for (const el of rawEls) {
   if (!isVisible(el)) continue;
+  const csEl = window.getComputedStyle(el);
   const rect = el.getBoundingClientRect();
   const role = inferRole(el);
   const name = getAccessibleName(el).replace(/\\s+/g, ' ').trim();
+  const dupKey = name ? (role + ':' + name.toLowerCase()) : '';
+  const nth = dupKey ? (occCounts[dupKey] || 0) : 0;
+  if (dupKey) occCounts[dupKey] = nth + 1;
   const placeholder = (el.getAttribute('placeholder') || '').trim();
   const testid = (el.getAttribute('data-testid') || el.getAttribute('data-test') || '').trim();
   let labelText = '';
@@ -152,6 +178,7 @@ for (const el of rawEls) {
     tag: el.tagName.toLowerCase(),
     role,
     name: name.slice(0, 80),
+    nth,
     label: labelText.slice(0, 80),
     placeholder: placeholder.slice(0, 60),
     testid: testid.slice(0, 60),
@@ -160,10 +187,41 @@ for (const el of rawEls) {
     expanded: el.getAttribute('aria-expanded') || '',
     selected: el.getAttribute('aria-selected') || el.getAttribute('aria-pressed') || '',
     href: (el.tagName.toLowerCase() === 'a' ? (el.getAttribute('href') || '') : '').slice(0, 120),
-    in_viewport: rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw
+    in_viewport: rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw,
+    is_fixed: csEl.position === 'fixed',
+    in_modal: Boolean(activeModal && activeModal.contains(el))
   });
 }
-const visText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 750);
+for (const item of els) {
+  const dupKey = item.name ? (item.role + ':' + item.name.toLowerCase()) : '';
+  item.same_name_count = dupKey ? (occCounts[dupKey] || 1) : 1;
+}
+const collectLiveText = () => {
+  const chunks = [];
+  const seenTxt = new Set();
+  const pushChunk = (raw, maxLen) => {
+    const t = (raw || '').replace(/\\s+/g, ' ').trim();
+    if (!t || seenTxt.has(t)) return;
+    seenTxt.add(t);
+    chunks.push(t.slice(0, maxLen || 180));
+  };
+  for (const el of document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [role="dialog"], [aria-modal="true"]')) {
+    if (!isVisible(el)) continue;
+    pushChunk(el.innerText || el.textContent, 260);
+    if (chunks.join(' | ').length >= 360) break;
+  }
+  for (const el of document.querySelectorAll('h1, h2, h3, h4, p, li, label, [role="alert"], [role="status"]')) {
+    if (!isVisible(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= 0 || r.top >= vh) continue;
+    pushChunk(el.innerText || el.textContent, 160);
+    if (chunks.join(' | ').length >= 750) break;
+  }
+  const joined = chunks.join(' | ').slice(0, 750);
+  if (joined) return joined;
+  return ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 750);
+};
+const visText = collectLiveText();
 """
 
 
@@ -373,22 +431,25 @@ class BrowserToolkit:
             return ""
 
     @staticmethod
-    def element_coverage_key(role: Optional[str], name: Optional[str]) -> str:
-        """Build a stable coverage key for an interactive element."""
+    def element_coverage_key(role: Optional[str], name: Optional[str], nth: Optional[int] = None) -> str:
+        """Build a stable coverage key for an interactive element (disambiguating duplicate names via nth)."""
         clean_name = (name or "").strip().lower()
         if not clean_name:
             return ""
         clean_role = (role or "element").strip().lower()
+        if nth is not None and int(nth) > 0:
+            return f"{clean_role}:{clean_name}#{int(nth)}"
         return f"{clean_role}:{clean_name}"
 
     @classmethod
-    def extract_live_page_state(cls, page: Any, max_elements: int = 80) -> dict[str, Any]:
+    def extract_live_page_state(cls, page: Any, max_elements: int = 250) -> dict[str, Any]:
         """Extract compact visible interactive elements, active overlays, headings, and DOM excerpt from a live Page."""
         if page is None:
             return {
                 "url": "",
                 "title": "",
                 "blocking_overlays": [],
+                "active_modal_selector": "",
                 "interactive_elements": [],
                 "headings": [],
                 "visible_text": "",
@@ -401,6 +462,7 @@ class BrowserToolkit:
                 "url": cur_url,
                 "title": "",
                 "blocking_overlays": [],
+                "active_modal_selector": "",
                 "interactive_elements": [],
                 "headings": [],
                 "visible_text": "",
@@ -436,7 +498,8 @@ class BrowserToolkit:
                 url: window.location.href || '',
                 title: document.title || '',
                 blocking_overlays: cleanOverlays,
-                interactive_elements: els.slice(0, maxEls || 80),
+                active_modal_selector: activeModalSelector,
+                interactive_elements: els.slice(0, maxEls || 250),
                 headings,
                 visible_text: visText,
                 dom_excerpt: domExcerpt.slice(0, 2000),
@@ -455,12 +518,21 @@ class BrowserToolkit:
             "url": cur_url,
             "title": "",
             "blocking_overlays": [],
+            "active_modal_selector": "",
             "interactive_elements": [],
             "headings": [],
             "visible_text": "",
             "dom_excerpt": "",
             "dom_hash": cur_url,
         }
+
+    @staticmethod
+    def is_unclickable_or_loading(el: dict[str, Any]) -> bool:
+        """Return True if an interactive element is disabled or shows a transient loading label."""
+        if bool(el.get("disabled")):
+            return True
+        name = str(el.get("name") or "").strip()
+        return bool(name and _TRANSIENT_LOADING_RE.match(name))
 
     @staticmethod
     def format_live_state_for_llm(
@@ -484,31 +556,60 @@ class BrowserToolkit:
         if headings:
             lines.append("Visible Headings: " + " | ".join(str(h) for h in headings[:10]))
 
-        shown = elements[:70]
-        if tested_keys is not None:
-            tested_count = sum(
-                1
+        shown = elements[:250]
+        active_modal_sel = str(state.get("active_modal_selector") or "").strip()
+        scope_to_modal = bool(
+            active_modal_sel
+            and any(
+                not BrowserToolkit.is_unclickable_or_loading(el) and el.get("in_modal")
                 for el in shown
-                if (k := BrowserToolkit.element_coverage_key(el.get("role"), el.get("name"))) and k in tested_keys
             )
-            lines.append(f"Coverage: {tested_count}/{len(shown)} visible interactive elements tested")
+        )
+        if scope_to_modal:
+            lines.append(
+                f"ACTIVE MODAL ({active_modal_sel}): Interact ONLY with controls inside this modal, "
+                "or close it before clicking background page elements."
+            )
+        untested_els: list[dict[str, Any]] = []
+        tested_els: list[dict[str, Any]] = []
+        skipped_els: list[dict[str, Any]] = []
+        for el in shown:
+            if BrowserToolkit.is_unclickable_or_loading(el):
+                skipped_els.append(el)
+                continue
+            if tested_keys is not None:
+                cov_key = BrowserToolkit.element_coverage_key(el.get("role"), el.get("name"), el.get("nth"))
+                if cov_key and cov_key in tested_keys:
+                    tested_els.append(el)
+                    continue
+            if scope_to_modal and not el.get("in_modal"):
+                continue
+            untested_els.append(el)
 
-        lines.append(f"Visible Interactive Elements ({len(shown)}):")
-        for idx, el in enumerate(shown, start=1):
+        if tested_keys is not None:
+            all_clickable = len(shown) - len(skipped_els)
+            lines.append(f"Coverage: {len(tested_els)}/{all_clickable} visible interactive elements tested")
+
+        ordered_untested = [e for e in untested_els if e.get("is_fixed")] + [e for e in untested_els if not e.get("is_fixed")]
+        render_els = ordered_untested[:120]
+        lines.append(f"Untested Interactive Elements ({len(render_els)}):")
+        for idx, el in enumerate(render_els, start=1):
             role = el.get("role") or "button"
             name = el.get("name") or ""
             label = el.get("label") or ""
             placeholder = el.get("placeholder") or ""
             testid = el.get("testid") or ""
+            same_cnt = int(el.get("same_name_count") or 1)
+            nth_val = el.get("nth")
             flags: list[str] = []
             if tested_keys is not None:
-                cov_key = BrowserToolkit.element_coverage_key(role, name)
+                cov_key = BrowserToolkit.element_coverage_key(role, name, nth_val)
                 if cov_key:
-                    flags.append("TESTED" if cov_key in tested_keys else "UNTESTED")
-            if el.get("in_viewport"):
+                    flags.append("UNTESTED")
+            elif el.get("in_viewport"):
                 flags.append("visible")
-            if el.get("disabled"):
-                flags.append("disabled")
+            if el.get("is_fixed"):
+                flags.append("floating")
             if el.get("expanded"):
                 flags.append(f"expanded={el['expanded']}")
             if el.get("selected"):
@@ -518,6 +619,8 @@ class BrowserToolkit:
             parts = [f"[{idx}] role={role}"]
             if name:
                 parts.append(f"name={json.dumps(name)}")
+            if same_cnt > 1 and nth_val is not None:
+                parts.append(f"nth={int(nth_val)}")
             if label and label != name:
                 parts.append(f"label={json.dumps(label)}")
             if placeholder and placeholder != name:
@@ -528,8 +631,27 @@ class BrowserToolkit:
                 parts.append(f"({', '.join(flags)})")
             lines.append("- " + " ".join(parts))
 
+        if tested_els:
+            tested_labels: list[str] = []
+            for el in tested_els:
+                r = str(el.get("role") or "button")
+                n = str(el.get("name") or "")[:30]
+                same_cnt = int(el.get("same_name_count") or 1)
+                nth_val = el.get("nth")
+                suffix = f"#{int(nth_val)}" if (same_cnt > 1 and nth_val is not None) else ""
+                tested_labels.append(f"{r}:{n}{suffix}")
+            compact_tested = ", ".join(tested_labels)[:3000]
+            lines.append(f"Already Tested ({len(tested_els)}): {compact_tested}")
+
+        if skipped_els:
+            skipped_labels = [
+                f"{str(el.get('role') or 'button')}:{str(el.get('name') or '')[:30]}"
+                for el in skipped_els[:6]
+            ]
+            lines.append(f"Disabled/Loading (do not click): {', '.join(skipped_labels)}")
+
         if vis_text:
-            lines.append(f"Visible Text Excerpt: {vis_text[:500]}")
+            lines.append(f"Visible Viewport & Status Text: {vis_text[:750]}")
         return "\n".join(lines)
 
     @staticmethod
@@ -538,6 +660,7 @@ class BrowserToolkit:
         role: Optional[str] = None,
         name: Optional[str] = None,
         selector: Optional[str] = None,
+        nth: Optional[int] = None,
     ) -> str:
         """Format a canonical human-readable Playwright accessible locator string."""
         strat = (strategy or "").strip().lower()
@@ -545,20 +668,25 @@ class BrowserToolkit:
         clean_role = (role or "button").strip().lower()
 
         if strat == "label" and clean_name:
-            return f"getByLabel({json.dumps(clean_name)})"
-        if strat == "text" and clean_name:
-            return f"getByText({json.dumps(clean_name)})"
-        if strat == "placeholder" and clean_name:
-            return f"getByPlaceholder({json.dumps(clean_name)})"
-        if strat in ("testid", "test_id") and clean_name:
-            return f"getByTestId({json.dumps(clean_name)})"
-        if strat == "role" or (role and clean_name):
+            base = f"getByLabel({json.dumps(clean_name)})"
+        elif strat == "text" and clean_name:
+            base = f"getByText({json.dumps(clean_name)})"
+        elif strat == "placeholder" and clean_name:
+            base = f"getByPlaceholder({json.dumps(clean_name)})"
+        elif strat in ("testid", "test_id") and clean_name:
+            base = f"getByTestId({json.dumps(clean_name)})"
+        elif strat == "role" or (role and clean_name):
             if clean_name:
-                return f"getByRole('{clean_role}', {{ name: {json.dumps(clean_name)} }})"
-            return f"getByRole('{clean_role}')"
-        if clean_name:
-            return f"getByText({json.dumps(clean_name)})"
-        return (selector or "body").strip()
+                base = f"getByRole('{clean_role}', {{ name: {json.dumps(clean_name)} }})"
+            else:
+                base = f"getByRole('{clean_role}')"
+        elif clean_name:
+            base = f"getByText({json.dumps(clean_name)})"
+        else:
+            base = (selector or "body").strip()
+        if nth is not None and int(nth) > 0:
+            return f"{base}.nth({int(nth)})"
+        return base
 
     @classmethod
     def build_playwright_locator(
@@ -569,6 +697,7 @@ class BrowserToolkit:
         role: Optional[str] = None,
         name: Optional[str] = None,
         selector: Optional[str] = None,
+        nth: Optional[int] = None,
     ) -> tuple[Any, str]:
         """
         Resolve a native Playwright Locator via get_by_role / get_by_label / get_by_text /
@@ -578,6 +707,21 @@ class BrowserToolkit:
         clean_name = (name or "").strip()
         clean_role = (role or "").strip().lower()
         clean_sel = (selector or "").strip()
+        nth_idx = int(nth) if (nth is not None and int(nth) > 0) else None
+        regex_match = re.match(r"^/(.+)/([gimsuy]*)$", clean_name) if clean_name else None
+        name_arg: Any = (
+            re.compile(regex_match.group(1), re.I if "i" in regex_match.group(2) else 0)
+            if regex_match
+            else clean_name
+        )
+
+        def _apply_nth(loc: Any, disp: str) -> tuple[Any, str]:
+            if nth_idx is not None:
+                if hasattr(loc, "nth"):
+                    loc = loc.nth(nth_idx)
+                if not re.search(r"\.nth\(\d+\)$", disp):
+                    disp = f"{disp}.nth({nth_idx})"
+            return loc, disp
 
         def _pick_exact_or_fuzzy(exact_loc: Any, fuzzy_loc: Any) -> Any:
             try:
@@ -587,47 +731,53 @@ class BrowserToolkit:
                 pass
             return fuzzy_loc
 
+        def _resolve_named(getter: Any) -> Any:
+            if isinstance(name_arg, re.Pattern):
+                return getter(name_arg)
+            return _pick_exact_or_fuzzy(getter(clean_name, exact=True), getter(clean_name))
+
         if strat == "role" and clean_role:
             disp = cls.format_accessible_locator("role", clean_role, clean_name)
             if hasattr(page, "get_by_role"):
                 if clean_name:
-                    return _pick_exact_or_fuzzy(
-                        page.get_by_role(clean_role, name=clean_name, exact=True),
-                        page.get_by_role(clean_role, name=clean_name),
-                    ), disp
-                return page.get_by_role(clean_role), disp
+                    if isinstance(name_arg, re.Pattern):
+                        return _apply_nth(page.get_by_role(clean_role, name=name_arg), disp)
+                    return _apply_nth(
+                        _pick_exact_or_fuzzy(
+                            page.get_by_role(clean_role, name=clean_name, exact=True),
+                            page.get_by_role(clean_role, name=clean_name),
+                        ),
+                        disp,
+                    )
+                return _apply_nth(page.get_by_role(clean_role), disp)
 
         if strat == "label" and clean_name and hasattr(page, "get_by_label"):
             disp = cls.format_accessible_locator("label", None, clean_name)
-            return _pick_exact_or_fuzzy(
-                page.get_by_label(clean_name, exact=True),
-                page.get_by_label(clean_name),
-            ), disp
+            return _apply_nth(_resolve_named(page.get_by_label), disp)
 
         if strat == "text" and clean_name and hasattr(page, "get_by_text"):
             disp = cls.format_accessible_locator("text", None, clean_name)
-            return _pick_exact_or_fuzzy(
-                page.get_by_text(clean_name, exact=True),
-                page.get_by_text(clean_name),
-            ), disp
+            return _apply_nth(_resolve_named(page.get_by_text), disp)
 
         if strat == "placeholder" and clean_name and hasattr(page, "get_by_placeholder"):
             disp = cls.format_accessible_locator("placeholder", None, clean_name)
-            return _pick_exact_or_fuzzy(
-                page.get_by_placeholder(clean_name, exact=True),
-                page.get_by_placeholder(clean_name),
-            ), disp
+            return _apply_nth(_resolve_named(page.get_by_placeholder), disp)
 
         if strat in ("testid", "test_id") and clean_name and hasattr(page, "get_by_test_id"):
             disp = cls.format_accessible_locator("testid", None, clean_name)
-            return page.get_by_test_id(clean_name), disp
+            return _apply_nth(page.get_by_test_id(clean_name), disp)
 
         if clean_role and clean_name and hasattr(page, "get_by_role"):
             disp = cls.format_accessible_locator("role", clean_role, clean_name)
-            return _pick_exact_or_fuzzy(
-                page.get_by_role(clean_role, name=clean_name, exact=True),
-                page.get_by_role(clean_role, name=clean_name),
-            ), disp
+            if isinstance(name_arg, re.Pattern):
+                return _apply_nth(page.get_by_role(clean_role, name=name_arg), disp)
+            return _apply_nth(
+                _pick_exact_or_fuzzy(
+                    page.get_by_role(clean_role, name=clean_name, exact=True),
+                    page.get_by_role(clean_role, name=clean_name),
+                ),
+                disp,
+            )
 
         if clean_sel:
             # Never pass ':has-text(...)' CSS into page.locator; translate back to accessible locators.
@@ -640,17 +790,24 @@ class BrowserToolkit:
                 text_val = has_text_m.group(2).strip()
                 if tag_prefix in ("button", "a") and hasattr(page, "get_by_role"):
                     mapped_role = "link" if tag_prefix == "a" else "button"
-                    return page.get_by_role(mapped_role, name=text_val), cls.format_accessible_locator(
-                        "role", mapped_role, text_val
+                    return _apply_nth(
+                        page.get_by_role(mapped_role, name=text_val),
+                        cls.format_accessible_locator("role", mapped_role, text_val),
                     )
                 if hasattr(page, "get_by_text"):
-                    return page.get_by_text(text_val), cls.format_accessible_locator("text", None, text_val)
+                    return _apply_nth(
+                        page.get_by_text(text_val),
+                        cls.format_accessible_locator("text", None, text_val),
+                    )
 
             loc = cls._to_playwright_locator(page, clean_sel)
-            return loc, clean_sel
+            return _apply_nth(loc, clean_sel)
 
         if clean_name and hasattr(page, "get_by_text"):
-            return page.get_by_text(clean_name), cls.format_accessible_locator("text", None, clean_name)
+            return _apply_nth(
+                page.get_by_text(clean_name),
+                cls.format_accessible_locator("text", None, clean_name),
+            )
 
         return page.locator("body"), "body"
 
@@ -741,6 +898,7 @@ class BrowserToolkit:
             name = action.get("name")
             selector = action.get("selector")
             value = action.get("value")
+            nth = action.get("nth")
             timeout_ms = int(action.get("timeout_ms") or 9000)
         else:
             action_type = action.action_type
@@ -749,6 +907,7 @@ class BrowserToolkit:
             name = getattr(action, "name", None)
             selector = action.selector
             value = action.value
+            nth = getattr(action, "nth", None)
             timeout_ms = int(action.timeout_ms or 9000)
 
         timeout_ms = max(timeout_ms, 8000)
@@ -787,6 +946,7 @@ class BrowserToolkit:
             role=role,
             name=name,
             selector=selector,
+            nth=nth,
         )
 
         if action_type == "click":

@@ -15,23 +15,23 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_healed_locator_hint(hint: str) -> tuple[str, Optional[str], str]:
-    """Parse Playwright-style locator strings (getByRole/getByText/getByLabel/getByTestId)."""
+    """Parse Playwright-style locator strings including quoted names and JS regex literals (/foo/i)."""
     raw = (hint or "").strip()
     m_role = re.search(
-        r"""getByRole\(\s*['"]([^'"]+)['"](?:\s*,\s*\{\s*name\s*:\s*['"]([^'"]+)['"])?""",
+        r"""getByRole\(\s*['"]([^'"]+)['"](?:\s*,\s*\{\s*name\s*:\s*(?:['"]([^'"]+)['"]|(/[^/]+/[gimsuy]*))\s*\})?""",
         raw,
     )
     if m_role:
-        return "role", m_role.group(1).strip(), (m_role.group(2) or "").strip()
-    m_label = re.search(r"""getByLabel\(\s*['"]([^'"]+)['"]""", raw)
+        return "role", m_role.group(1).strip(), (m_role.group(2) or m_role.group(3) or "").strip()
+    m_label = re.search(r"""getByLabel\(\s*(?:['"]([^'"]+)['"]|(/[^/]+/[gimsuy]*))""", raw)
     if m_label:
-        return "label", None, m_label.group(1).strip()
-    m_text = re.search(r"""getByText\(\s*['"]([^'"]+)['"]""", raw)
+        return "label", None, (m_label.group(1) or m_label.group(2) or "").strip()
+    m_text = re.search(r"""getByText\(\s*(?:['"]([^'"]+)['"]|(/[^/]+/[gimsuy]*))""", raw)
     if m_text:
-        return "text", None, m_text.group(1).strip()
-    m_placeholder = re.search(r"""getByPlaceholder\(\s*['"]([^'"]+)['"]""", raw)
+        return "text", None, (m_text.group(1) or m_text.group(2) or "").strip()
+    m_placeholder = re.search(r"""getByPlaceholder\(\s*(?:['"]([^'"]+)['"]|(/[^/]+/[gimsuy]*))""", raw)
     if m_placeholder:
-        return "placeholder", None, m_placeholder.group(1).strip()
+        return "placeholder", None, (m_placeholder.group(1) or m_placeholder.group(2) or "").strip()
     m_testid = re.search(r"""getByTestId\(\s*['"]([^'"]+)['"]""", raw)
     if m_testid:
         return "testid", None, m_testid.group(1).strip()
@@ -56,6 +56,7 @@ class BrowserAction(BaseModel):
     locator_strategy: Optional[str] = None
     role: Optional[str] = None
     name: Optional[str] = None
+    nth: Optional[int] = Field(None, ge=0)
     selector: Optional[str] = None
     value: Optional[str] = None
     description: str = ""
@@ -106,6 +107,7 @@ class NavigatorGraphState(TypedDict, total=False):
     dom_summary: Optional[str]
     persona_hint: str
     healed_locator_hint: Optional[str]
+    failed_step_number: Optional[int]
     max_steps: int
     use_live_browser: bool
     record_traces: bool
@@ -139,13 +141,7 @@ class NavigatorAgent:
     and returns fresh telemetry + screenshots back to PlannerSupervisor.
     """
 
-    def __init__(
-        self,
-        api_key: Optional[str] = None,
-        model_name: Optional[str] = None,
-        provider: Optional[str] = None,
-        llm: Optional[Any] = None,
-    ) -> None:
+    def __init__(self) -> None:
         self._graph = self.build_navigator_graph()
 
     def build_navigator_graph(self):
@@ -239,6 +235,7 @@ class NavigatorAgent:
         dom_summary: Optional[str] = None,
         persona_hint: str = "",
         healed_locator_hint: Optional[str] = None,
+        failed_step_number: Optional[int] = None,
         max_steps: int = 15,
         stream_id: Optional[str] = None,
         run_id: Optional[str] = None,
@@ -271,9 +268,6 @@ class NavigatorAgent:
             execution_mode="playwright",
         )
 
-        if stream_mgr and stream_id:
-            stream_mgr.push_log(stream_id, "Navigator Agent", f"Starting {goal_id}: {goal_title}...", status="info")
-
         step_results: list[NavigationStepResult] = []
         failures: list[dict[str, Any]] = []
         force_refresh = False
@@ -291,9 +285,18 @@ class NavigatorAgent:
             heal_hint_used = False
             if healed_locator_hint and not healed_locator_hint.startswith("OVERLAY_DISMISS:"):
                 parsed_heal = _parse_healed_locator_hint(healed_locator_hint)
+            retry_start_idx = 1
+            if (
+                parsed_heal
+                and failed_step_number is not None
+                and 1 <= int(failed_step_number) <= total_planned
+            ):
+                retry_start_idx = int(failed_step_number)
             completion_reason = f"Executed all {total_planned} dispatched step(s) cleanly."
 
             for idx, p_step in enumerate(planned_steps, start=1):
+                if idx < retry_start_idx:
+                    continue
                 blocker = browser_session.ensure_no_blocking_overlay(goal_text=goal_text)
                 live_state, compact_dom, _ = browser_session.observe(force_refresh=force_refresh)
                 force_refresh = False
@@ -366,16 +369,27 @@ class NavigatorAgent:
                 loc_strat = str(p_step.get("locator_strategy") or "role").strip().lower()
                 role_val = p_step.get("role")
                 target_name = p_step.get("target_hint") or p_step.get("name")
+                raw_nth = p_step.get("nth")
+                nth_val: Optional[int] = None
+                if isinstance(raw_nth, int) and not isinstance(raw_nth, bool) and raw_nth >= 0:
+                    nth_val = raw_nth
+                elif isinstance(raw_nth, str) and raw_nth.strip().isdigit():
+                    nth_val = int(raw_nth.strip())
                 input_val = p_step.get("input_value") or p_step.get("value")
                 desc_val = str(p_step.get("description") or "").strip()
 
                 if parsed_heal and not heal_hint_used and exec_type not in ("press", "scroll", "wait_for_visible"):
                     h_strat, h_role, h_name = parsed_heal
-                    if h_name and (not target_name or h_name.lower() == str(target_name).lower() or idx == total_planned):
+                    should_apply_heal = (
+                        (failed_step_number is not None and idx == int(failed_step_number))
+                        or (failed_step_number is None and bool(h_name))
+                    )
+                    if should_apply_heal and h_name:
                         loc_strat, role_val, target_name = h_strat, h_role, h_name
+                        nth_val = None
                         heal_hint_used = True
 
-                acc_selector = BrowserToolkit.format_accessible_locator(loc_strat, role_val, target_name)
+                acc_selector = BrowserToolkit.format_accessible_locator(loc_strat, role_val, target_name, nth=nth_val)
                 if not desc_val:
                     desc_val = f"{exec_type} {acc_selector or input_val or ''}".strip()
 
@@ -385,18 +399,12 @@ class NavigatorAgent:
                     locator_strategy=loc_strat,
                     role=role_val,
                     name=str(target_name) if target_name is not None else None,
+                    nth=nth_val,
                     selector=acc_selector,
                     value=str(input_val) if input_val is not None else None,
                     description=desc_val,
                     timeout_ms=9000,
                 )
-                if stream_mgr and stream_id:
-                    stream_mgr.push_log(
-                        stream_id,
-                        "Navigator Agent",
-                        f"[Planner Plan] Step {idx}/{total_planned}: {action.description}",
-                        status="info",
-                    )
 
                 step_res, fail_dict = browser_session.execute_single_action(
                     goal_id=goal_id,
@@ -421,9 +429,6 @@ class NavigatorAgent:
                     stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} FAILED: {completion_reason}", status="error")
                 break
 
-            if final_status == "passed" and stream_mgr and stream_id:
-                stream_mgr.push_log(stream_id, "Navigator Agent", f"{goal_id} PASSED ({len(step_results)} step(s)): {completion_reason}", status="success")
-
         browser_session.trace_manager.stop_trace(trace.trace_id, overall_status=final_status)
         return NavigationRunResult(
             scenario_id=goal_id,
@@ -446,6 +451,7 @@ class NavigatorAgent:
             dom_summary=state.get("dom_summary"),
             persona_hint=state.get("persona_hint", ""),
             healed_locator_hint=state.get("healed_locator_hint"),
+            failed_step_number=state.get("failed_step_number"),
             max_steps=int(state.get("max_steps", 15)),
             stream_id=state.get("stream_id"),
             run_id=state.get("run_id"),
@@ -461,6 +467,7 @@ class NavigatorAgent:
         dom_summary: Optional[str] = None,
         persona_hint: str = "",
         healed_locator_hint: Optional[str] = None,
+        failed_step_number: Optional[int] = None,
         max_steps: int = 15,
         stream_id: Optional[str] = None,
         run_id: Optional[str] = None,
@@ -473,6 +480,7 @@ class NavigatorAgent:
                 "dom_summary": dom_summary,
                 "persona_hint": persona_hint,
                 "healed_locator_hint": healed_locator_hint,
+                "failed_step_number": failed_step_number,
                 "max_steps": max_steps,
                 "stream_id": stream_id,
                 "run_id": run_id,
@@ -507,6 +515,7 @@ class NavigatorAgent:
         if isinstance(current_goal, BaseModel):
             current_goal = current_goal.model_dump()
         healed_hint = state.get("healed_locator_hint")
+        failed_step_num = state.get("failed_step_number")
         persona_hint = _format_assigned_persona(state.get("assigned_persona"), personas_data)
         res = self.execute_goal(
             target_url=target_url,
@@ -515,6 +524,7 @@ class NavigatorAgent:
             dom_summary=dom_summary,
             persona_hint=persona_hint,
             healed_locator_hint=healed_hint,
+            failed_step_number=int(failed_step_num) if failed_step_num is not None else None,
             max_steps=max_steps,
             stream_id=stream_id,
             run_id=run_id,
@@ -530,7 +540,29 @@ class NavigatorAgent:
         replaced = False
         for idx, entry in enumerate(existing_nav):
             if isinstance(entry, dict) and entry.get("scenario_id") == res.scenario_id:
-                existing_nav[idx] = res_dict
+                prev_steps = list(entry.get("steps") or [])
+                new_steps = list(res_dict.get("steps") or [])
+                merged_steps: list[dict[str, Any]] = []
+                for s_idx, s in enumerate([*prev_steps, *new_steps], start=1):
+                    if isinstance(s, dict):
+                        copied = dict(s)
+                        copied["step_number"] = s_idx
+                        merged_steps.append(copied)
+                merged_failures = [*list(entry.get("failures") or []), *list(res_dict.get("failures") or [])]
+                prev_status = str(entry.get("overall_status") or "passed")
+                new_status = str(res_dict.get("overall_status") or "passed")
+                merged_status = "failed" if (prev_status == "failed" or new_status == "failed") else new_status
+                prev_reason = str(entry.get("completion_reason") or "").strip()
+                new_reason = str(res_dict.get("completion_reason") or "").strip()
+                merged_reason = " | ".join(r for r in (prev_reason, new_reason) if r)
+                existing_nav[idx] = {
+                    **entry,
+                    **res_dict,
+                    "overall_status": merged_status,
+                    "completion_reason": merged_reason,
+                    "steps": merged_steps,
+                    "failures": merged_failures,
+                }
                 replaced = True
                 break
         if not replaced:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import time
 from typing import Any, Literal, Optional, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -86,6 +88,8 @@ class SwarmGraphState(TypedDict, total=False):
     app_context: Optional[str]
     objectives: list[str]
     persona_count: int
+    persona_request: Optional[str]
+    persona_requests_count: int
     browser_session: Optional[Any]
     max_steps_per_goal: int
     use_live_browser: bool
@@ -93,7 +97,6 @@ class SwarmGraphState(TypedDict, total=False):
     run_id: Optional[str]
     stream_id: Optional[str]
     test_plan: dict[str, Any]
-    planner_error: Optional[str]
     personas: dict[str, Any]
     navigation_results: list[dict[str, Any]]
     raw_failures: list[dict[str, Any]]
@@ -108,6 +111,8 @@ class SwarmGraphState(TypedDict, total=False):
     current_goal: Optional[dict[str, Any]]
     assigned_persona: Optional[dict[str, Any]]
     healed_locator_hint: Optional[str]
+    is_retry_dispatch: bool
+    failed_step_number: Optional[int]
     goal_retries: dict[str, int]
     max_heal_retries_per_goal: int
     pending_failures: list[dict[str, Any]]
@@ -118,6 +123,8 @@ class SwarmGraphState(TypedDict, total=False):
     supervisor_history: list[str]
     planner_memory: dict[str, Any]
     max_turns: int
+    max_duration_seconds: int
+    run_started_at: float
     turns_used: int
     consecutive_dedup_skips: int
     last_observation: str
@@ -207,10 +214,6 @@ class HealingAgent:
             cleaned = code
             if any(tok in low for tok in forbidden):
                 cleaned = (
-                    f"const target = page.{selector} if not selector.startswith('page.') else {selector};\n"
-                    f"await target.waitFor({{ state: 'visible', timeout: 9000 }});\n"
-                    f"await target.click();"
-                ) if False else (
                     f"const target = {selector if selector.startswith('page.') else f'page.{selector}'};\n"
                     f"await target.waitFor({{ state: 'visible', timeout: 9000 }});\n"
                     f"await target.click();"
@@ -360,9 +363,6 @@ class HealingAgent:
 
     def heal_locator(self, context: BrokenLocatorContext | dict[str, Any]) -> HealingSuggestion:
         return self._graph.invoke({"items": [context], "target_url": ""})["healing_report"].suggestions[0]
-
-    def heal_batch(self, items: list[BrokenLocatorContext | dict[str, Any]], target_url: str = "") -> HealingReport:
-        return self._graph.invoke({"items": items, "target_url": target_url})["healing_report"]
 
     @staticmethod
     def _infer_target_from_dom(ctx: BrokenLocatorContext) -> tuple[str, str, str]:
@@ -533,12 +533,12 @@ def build_swarm_graph(
     from ..browser.trace_manager import get_stream_manager
     from .navigator_agent import NavigatorAgent
     from .persona_agent import PersonaAgent
-    from .planner_agent import PlannerAgent, PlannerMemory
+    from .planner_agent import ChecklistItem, PlannerAgent, PlannerMemory
     from .triage_agent import TriageAgent
 
     planner = planner_agent or PlannerAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
     persona = persona_agent or PersonaAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
-    navigator = navigator_agent or NavigatorAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
+    navigator = navigator_agent or NavigatorAgent()
     triage = triage_agent or TriageAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
     healing = healing_agent or HealingAgent(api_key=api_key, model_name=model_name, provider=provider, llm=llm)
 
@@ -587,12 +587,13 @@ def build_swarm_graph(
             last_res = out.get("last_goal_result") or {}
             if isinstance(last_res, dict) and last_res.get("scenario_id"):
                 st = str(last_res.get("overall_status") or "failed")
-                stream_mgr.push_log(
-                    stream_id,
-                    "Navigator Agent",
-                    f"Finished {last_res['scenario_id']}: {st.upper()}.",
-                    status="success" if st == "passed" else "warning",
-                )
+                if st != "passed":
+                    stream_mgr.push_log(
+                        stream_id,
+                        "Navigator",
+                        f"Finished {last_res['scenario_id']}: {st.upper()}.",
+                        status="warning",
+                    )
         elif stage_name == "triage" and out.get("triage_report"):
             tr = out["triage_report"]
             stream_mgr.update_partial(stream_id, "triage_report", tr)
@@ -615,7 +616,8 @@ def build_swarm_graph(
             stream_mgr = get_stream_manager() if stream_id else None
             if stream_mgr and stream_id:
                 stream_mgr.update_stage(stream_id, stage_name, start_msg, stage_index=stage_idx)
-                stream_mgr.push_log(stream_id, f"{stage_name.title()} Agent", start_msg, status="info")
+                if stage_name != "navigator":
+                    stream_mgr.push_log(stream_id, f"{stage_name.title()} Agent", start_msg, status="info")
             out = dict(fn(state) or {})
             out["supervisor_phase"] = phase_after
             _emit_stage_output(stage_name, out, stream_mgr, stream_id)
@@ -626,7 +628,7 @@ def build_swarm_graph(
     def _format_personas_summary(personas_dict: dict[str, Any]) -> str:
         p_list = [p for p in (personas_dict.get("personas") or []) if isinstance(p, dict)]
         if not p_list:
-            return "Methodical QA Explorer (use safe synthetic data)"
+            return ""
         lines: list[str] = []
         for p in p_list[:4]:
             synth = p.get("synthetic_data") or {}
@@ -656,10 +658,30 @@ def build_swarm_graph(
         reason = str(res_dict.get("completion_reason") or "").strip()
         summary = f"{gid} -> {st}"
         if parts:
-            summary += ": " + " ; ".join(parts[:4])
+            if len(parts) <= 12:
+                rendered_parts = parts
+            else:
+                omitted = len(parts) - 10
+                rendered_parts = [*parts[:4], f"... (+{omitted} steps omitted) ...", *parts[-6:]]
+            summary += ": " + " ; ".join(rendered_parts)
         elif reason:
             summary += f": {reason[:160]}"
         return summary
+
+    def _mark_task_failed(memory: PlannerMemory, gid: str, reason: str) -> None:
+        item = next((c for c in memory.checklist if c.id == gid), None)
+        if item and item.status != "done":
+            memory.apply_updates(
+                [ChecklistItem(id=gid, title=item.title, status="failed", result_note=reason[:160])]
+            )
+
+    def _failure_retry_key(gid: str, failures: list[dict[str, Any]], fallback_step: Optional[int] = None) -> tuple[str, Optional[int]]:
+        if failures and isinstance(failures[0], dict):
+            sel = str(failures[0].get("failed_selector") or "").strip().lower()
+            raw_step = failures[0].get("step_number")
+            step_num = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 1 else fallback_step
+            return (f"{gid}:{sel}" if sel else gid, step_num)
+        return (gid, fallback_step)
 
     def _run_react_turn(
         state: SwarmGraphState,
@@ -675,7 +697,9 @@ def build_swarm_graph(
         last_observation: str,
     ) -> dict[str, Any]:
         target_url = str(state.get("target_url") or "")
-        max_turns = int(state.get("max_turns") or 15)
+        max_turns = int(state.get("max_turns") or 60)
+        max_duration_seconds = int(state.get("max_duration_seconds") or 600)
+        run_started_at = float(state.get("run_started_at") or time.monotonic())
         session = state.get("browser_session")
 
         def _finish(summary_msg: str, resolved_model: Optional[str] = None) -> dict[str, Any]:
@@ -697,6 +721,9 @@ def build_swarm_graph(
                     "turns_used": turns_used,
                     "consecutive_dedup_skips": dedup_skips,
                     "last_observation": last_observation,
+                    "run_started_at": run_started_at,
+                    "is_retry_dispatch": False,
+                    "failed_step_number": None,
                     "current_goal": None,
                     "assigned_persona": None,
                     "healed_locator_hint": None,
@@ -716,6 +743,9 @@ def build_swarm_graph(
                 "turns_used": turns_used,
                 "consecutive_dedup_skips": dedup_skips,
                 "last_observation": last_observation,
+                "run_started_at": run_started_at,
+                "is_retry_dispatch": False,
+                "failed_step_number": None,
                 "current_goal": None,
                 "assigned_persona": None,
                 "healed_locator_hint": None,
@@ -726,6 +756,12 @@ def build_swarm_graph(
                 "supervisor_history": history,
                 "current_agent": "planner_supervisor",
             }
+
+        if stream_mgr and stream_id and stream_mgr.is_stop_requested(stream_id):
+            return _finish("Stopped by user request. Wrapping up swarm run cleanly.")
+
+        if max_duration_seconds > 0 and (time.monotonic() - run_started_at) >= max_duration_seconds:
+            return _finish(f"Reached max duration ({max_duration_seconds}s). Wrapping up swarm run.")
 
         if turns_used >= max_turns:
             return _finish(f"Reached max {max_turns} ReAct turns. Wrapping up swarm run.")
@@ -740,9 +776,10 @@ def build_swarm_graph(
             coverage = dict(state.get("coverage_summary") or {})
 
         personas_summary = _format_personas_summary(personas_dict)
+        persona_requests_count = int(state.get("persona_requests_count") or 0)
         resolved_model: Optional[str] = None
 
-        for _dedup_attempt in range(2):
+        for _dedup_attempt in range(5):
             next_turn_num = turns_used + 1
             if stream_mgr and stream_id:
                 stream_mgr.update_stage(
@@ -780,24 +817,62 @@ def build_swarm_graph(
             )
             if stream_mgr and stream_id:
                 stream_mgr.update_partial(stream_id, "test_plan", tp_dict)
-                thought_preview = (decision.thought or "").strip()[:180]
-                if thought_preview:
-                    stream_mgr.push_log(
-                        stream_id,
-                        "Planner Supervisor",
-                        f"Turn {turns_used}/{max_turns} Thought: {thought_preview}",
-                        status="info",
-                    )
+
+            if decision.decision == "request_persona":
+                if persona_requests_count < 8:
+                    brief = (
+                        decision.persona_brief
+                        or decision.thought
+                        or "Create synthetic persona for visible form/workflow"
+                    ).strip()
+                    persona_requests_count += 1
+                    history.append(f"supervisor->persona:turn{turns_used}")
+                    if stream_mgr and stream_id:
+                        stream_mgr.push_log(
+                            stream_id,
+                            "Planner Supervisor",
+                            f"Turn {turns_used}/{max_turns} -> Persona Agent: Requesting persona for: {brief[:200]}",
+                            status="info",
+                        )
+                    return {
+                        "test_plan": tp_dict,
+                        "planner_memory": memory.model_dump(),
+                        "coverage_summary": coverage,
+                        "turns_used": turns_used,
+                        "consecutive_dedup_skips": dedup_skips,
+                        "last_observation": last_observation,
+                        "run_started_at": run_started_at,
+                        "is_retry_dispatch": False,
+                        "failed_step_number": None,
+                        "persona_request": brief,
+                        "persona_requests_count": persona_requests_count,
+                        "next_agent": "persona",
+                        "supervisor_history": history,
+                        "current_agent": "planner_supervisor",
+                    }
+                limit_msg = "Persona request limit reached; act directly using existing personas or synthetic inputs."
+                memory.append_log(limit_msg)
+                last_observation = limit_msg
+                continue
 
             if decision.decision == "finish" or not decision.actions:
+                if stream_mgr and stream_id:
+                    thought_preview = (decision.thought or "").strip()[:180]
+                    if thought_preview:
+                        stream_mgr.push_log(
+                            stream_id,
+                            "Planner Supervisor",
+                            f"Turn {turns_used}/{max_turns} Thought: {thought_preview}",
+                            status="info",
+                        )
                 done_msg = decision.completion_summary or "All planned checks completed. Wrapping up swarm run."
                 return _finish(done_msg, resolved_model=resolved_model)
 
-            dom_prefix = dom_hash[:40]
+            dom_sig = hashlib.md5(dom_hash.encode("utf-8", errors="ignore")).hexdigest()[:12] if dom_hash else "empty"
             filtered_actions: list[dict[str, Any]] = []
             new_sigs: list[str] = []
             for act in decision.actions:
-                sig = f"{act.action}|{act.role or ''}|{(act.target_hint or '').strip().lower()}|{dom_prefix}"
+                sig = f"{act.action}|{act.role or ''}|{(act.target_hint or '').strip().lower()}|{act.nth if act.nth is not None else ''}|{dom_sig}"
                 if sig in memory.executed_signatures or sig in new_sigs:
                     continue
                 new_sigs.append(sig)
@@ -805,10 +880,17 @@ def build_swarm_graph(
 
             if not filtered_actions:
                 dedup_skips += 1
-                warn = "Skipped duplicate action(s) already executed on unchanged DOM. Pick an [UNTESTED] control or finish."
+                untested_hint = ""
+                untested_samples = coverage.get("untested_samples") or []
+                if untested_samples:
+                    untested_hint = " Remaining untested: " + ", ".join(str(x) for x in untested_samples[:12])
+                warn = (
+                    "Skipped duplicate action(s) already executed on unchanged DOM. "
+                    f"Pick an [UNTESTED] control or finish.{untested_hint}"
+                )
                 memory.append_log(warn)
                 last_observation = warn
-                if dedup_skips >= 2 or turns_used >= max_turns:
+                if dedup_skips >= 5 or turns_used >= max_turns:
                     return _finish("Stopped after repeated duplicate actions on unchanged DOM.", resolved_model=resolved_model)
                 continue
 
@@ -826,13 +908,20 @@ def build_swarm_graph(
                 "steps": filtered_actions,
             }
             assigned = _pick_persona_for_goal(goal, turns_used - 1, personas_dict)
-            pname = assigned.get("name", "Default QA") if isinstance(assigned, dict) else "Default QA"
+            pname = assigned.get("name", "") if isinstance(assigned, dict) else ""
+            persona_tag = f"(Persona: {pname}) " if pname else ""
             history.append(f"supervisor->navigator:{task_id}:turn{turns_used}")
             if stream_mgr and stream_id:
+                action_preview = "; ".join(
+                    f"{i}) {a['action']} {a.get('target_hint') or a.get('input_value') or a.get('description', '')}"
+                    + (f" [nth={a['nth']}]" if a.get("nth") is not None else "")
+                    for i, a in enumerate(filtered_actions, start=1)
+                )
+                thought_short = (decision.thought or "").strip()[:140]
                 stream_mgr.push_log(
                     stream_id,
                     "Planner Supervisor",
-                    f"Turn {turns_used}/{max_turns} dispatching {len(filtered_actions)} action(s) for {task_id} ({task_title}) as '{pname}'.",
+                    f"Turn {turns_used}/{max_turns} {persona_tag}-> Navigator [{task_id}: {task_title}]: {thought_short} | Plan ({len(filtered_actions)}): {action_preview[:240]}",
                     status="info",
                 )
             return {
@@ -842,6 +931,10 @@ def build_swarm_graph(
                 "turns_used": turns_used,
                 "consecutive_dedup_skips": dedup_skips,
                 "last_observation": last_observation,
+                "run_started_at": run_started_at,
+                "is_retry_dispatch": False,
+                "failed_step_number": None,
+                "persona_requests_count": persona_requests_count,
                 "current_goal_index": turns_used - 1,
                 "current_goal": goal,
                 "assigned_persona": assigned,
@@ -873,27 +966,25 @@ def build_swarm_graph(
         last_observation = str(state.get("last_observation") or "")
 
         if phase in ("", "init"):
-            if personas_dict and (personas_dict.get("personas") or []):
-                return _run_react_turn(
-                    state, memory, personas_dict, raw_failures, history, stream_mgr, stream_id,
-                    turns_used=turns_used, dedup_skips=dedup_skips, last_observation=last_observation,
-                )
-            history.append("supervisor->persona")
-            return {
-                "planner_memory": memory.model_dump(),
-                "turns_used": turns_used,
-                "consecutive_dedup_skips": dedup_skips,
-                "last_observation": last_observation,
-                "supervisor_phase": "planned",
-                "next_agent": "persona",
-                "supervisor_history": history,
-                "current_agent": "planner_supervisor",
-            }
-
-        if phase == "personas_ready":
             return _run_react_turn(
                 state, memory, personas_dict, raw_failures, history, stream_mgr, stream_id,
                 turns_used=turns_used, dedup_skips=dedup_skips, last_observation=last_observation,
+            )
+
+        if phase == "personas_ready":
+            p_list = [p for p in (personas_dict.get("personas") or []) if isinstance(p, dict)]
+            if p_list:
+                summary_parts = [
+                    f"{p.get('name', 'QA')} (data={str(p.get('synthetic_data') or {})[:120]})"
+                    for p in p_list[-2:]
+                ]
+                note = "PersonaAgent created: " + " | ".join(summary_parts) + ". Now execute the form/workflow using this persona."
+            else:
+                note = "PersonaAgent returned no personas; proceed directly with safe synthetic inputs."
+            memory.append_log(note)
+            return _run_react_turn(
+                state, memory, personas_dict, raw_failures, history, stream_mgr, stream_id,
+                turns_used=turns_used, dedup_skips=dedup_skips, last_observation=note,
             )
 
         if phase == "navigated":
@@ -905,8 +996,10 @@ def build_swarm_graph(
             obs = _summarize_goal_result(last_res) if isinstance(last_res, dict) and last_res else f"{gid} completed."
             memory.append_log(obs)
             last_observation = obs
+            was_retry = bool(state.get("is_retry_dispatch"))
+            retry_key, fail_step = _failure_retry_key(gid, last_failures)
 
-            if last_failures and retries.get(gid, 0) == 0:
+            if last_failures and not was_retry and retries.get(retry_key, 0) < max_retries:
                 err_preview = str((last_failures[0] or {}).get("error_message") or "failure")[:120]
                 memory.discovered_issues.append(f"{gid}: {err_preview}")
                 history.append(f"supervisor->triage:{gid}")
@@ -920,19 +1013,28 @@ def build_swarm_graph(
                 return {
                     "planner_memory": memory.model_dump(),
                     "last_observation": last_observation,
+                    "is_retry_dispatch": False,
+                    "failed_step_number": fail_step,
                     "raw_failures": merged_failures,
                     "pending_failures": last_failures,
                     "next_agent": "triage",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
                 }
-            if not last_failures and retries.get(gid, 0) > 0:
+            if last_failures:
+                _mark_task_failed(memory, gid, f"Retry failed: {obs[:120]}")
+                last_observation = (
+                    f"{obs} | NOTE: Retry for {gid} FAILED. Mark {gid} as 'failed' in checklist_updates "
+                    "and move on to a DIFFERENT [UNTESTED] control — DO NOT retry the same action."
+                )
+                memory.append_log(f"{gid} retry failed; moving to next untested control.")
+            elif was_retry:
                 history.append(f"supervisor:verified_heal:{gid}")
                 memory.append_log(f"{gid} healed retry VERIFIED PASSED.")
                 if stream_mgr and stream_id:
                     stream_mgr.push_log(stream_id, "Planner Supervisor", f"{gid} healed retry VERIFIED PASSED.", status="success")
             return _run_react_turn(
-                {**state, "raw_failures": merged_failures},
+                {**state, "raw_failures": merged_failures, "is_retry_dispatch": False, "failed_step_number": None},
                 memory, personas_dict, merged_failures, history, stream_mgr, stream_id,
                 turns_used=turns_used, dedup_skips=dedup_skips, last_observation=last_observation,
             )
@@ -942,6 +1044,11 @@ def build_swarm_graph(
             last_diags = list(state.get("last_triage_diagnoses") or [])
             goal = state.get("current_goal")
             gid = _goal_id(goal, idx)
+            retry_key, fail_step = _failure_retry_key(
+                gid,
+                list(state.get("last_goal_failures") or []),
+                fallback_step=state.get("failed_step_number"),
+            )
             if candidates:
                 history.append(f"supervisor->healing:{gid if goal else 'prefilled'}")
                 if stream_mgr and stream_id:
@@ -953,22 +1060,25 @@ def build_swarm_graph(
                     )
                 return {
                     "planner_memory": memory.model_dump(),
+                    "failed_step_number": fail_step,
                     "next_agent": "healing",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
                 }
-            should_overlay_retry = bool(goal) and retries.get(gid, 0) < max_retries and any(
+            should_overlay_retry = bool(goal) and retries.get(retry_key, 0) < max_retries and any(
                 isinstance(d, dict) and (d.get("category") == "OVERLAY_BLOCKING" or d.get("recommended_next_agent") == "retry_verification")
                 for d in last_diags
             )
             if should_overlay_retry:
-                retries[gid] = retries.get(gid, 0) + 1
+                retries[retry_key] = retries.get(retry_key, 0) + 1
                 history.append(f"supervisor->navigator_retry:{gid}:overlay")
                 if stream_mgr and stream_id:
                     stream_mgr.push_log(stream_id, "Planner Supervisor", f"Dispatching {gid} overlay-clear verification retry to Navigator.", status="info")
                 return {
                     "planner_memory": memory.model_dump(),
                     "goal_retries": retries,
+                    "is_retry_dispatch": True,
+                    "failed_step_number": fail_step,
                     "healed_locator_hint": "OVERLAY_DISMISS:blocking_overlay",
                     "next_agent": "navigator",
                     "supervisor_history": history,
@@ -984,7 +1094,11 @@ def build_swarm_graph(
                     "current_agent": "planner_supervisor",
                 }
             diag_summary = ", ".join(str(d.get("category") or "ERROR") for d in last_diags if isinstance(d, dict))
-            note = f"Triage verdict for {gid}: {diag_summary or 'non-healable failure'}."
+            _mark_task_failed(memory, gid, f"Triage: {diag_summary or 'non-healable failure'}")
+            note = (
+                f"Triage verdict for {gid}: {diag_summary or 'non-healable failure'}. "
+                f"Mark {gid} as 'failed' and move to a DIFFERENT [UNTESTED] control — DO NOT repeat the failed action."
+            )
             memory.append_log(note)
             return _run_react_turn(
                 state, memory, personas_dict, raw_failures, history, stream_mgr, stream_id,
@@ -995,8 +1109,13 @@ def build_swarm_graph(
             last_sugs = list(state.get("last_healing_suggestions") or [])
             goal = state.get("current_goal")
             gid = _goal_id(goal, idx)
-            if goal and last_sugs and retries.get(gid, 0) < max_retries:
-                retries[gid] = retries.get(gid, 0) + 1
+            retry_key, fail_step = _failure_retry_key(
+                gid,
+                list(state.get("last_goal_failures") or []),
+                fallback_step=state.get("failed_step_number"),
+            )
+            if goal and last_sugs and retries.get(retry_key, 0) < max_retries:
+                retries[retry_key] = retries.get(retry_key, 0) + 1
                 hint = str(last_sugs[0].get("primary_healed_locator") or "")
                 history.append(f"supervisor->navigator_retry:{gid}:{hint}")
                 if stream_mgr and stream_id:
@@ -1004,6 +1123,8 @@ def build_swarm_graph(
                 return {
                     "planner_memory": memory.model_dump(),
                     "goal_retries": retries,
+                    "is_retry_dispatch": True,
+                    "failed_step_number": fail_step,
                     "healed_locator_hint": hint,
                     "next_agent": "navigator",
                     "supervisor_history": history,
@@ -1018,7 +1139,11 @@ def build_swarm_graph(
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
                 }
-            note = f"Healing finished for {gid}; continuing ReAct plan."
+            _mark_task_failed(memory, gid, "Healing finished without retry")
+            note = (
+                f"Healing finished for {gid} without retry. "
+                f"Mark {gid} as 'failed' and move to a DIFFERENT [UNTESTED] control — DO NOT repeat the failed action."
+            )
             memory.append_log(note)
             return _run_react_turn(
                 state, memory, personas_dict, raw_failures, history, stream_mgr, stream_id,

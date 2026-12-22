@@ -76,6 +76,8 @@ export interface TestRunCreateRequest {
   dom_snapshot?: string | null;
   objectives?: string[];
   persona_count?: number;
+  max_turns?: number;
+  max_duration_seconds?: number;
   raw_failures?: Record<string, unknown>[];
   provider?: string | null;
   model_name?: string | null;

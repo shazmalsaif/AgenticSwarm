@@ -228,6 +228,7 @@ class LiveStreamManager:
                 "partial_results": dict((existing or {}).get("partial_results") or {}),
                 "events": list((existing or {}).get("events") or []),
                 "video_urls": list((existing or {}).get("video_urls") or []),
+                "stop_requested": bool((existing or {}).get("stop_requested", False)),
                 "started_at": (existing or {}).get("started_at") or now_iso,
                 "updated_at": now_iso,
             }
@@ -264,6 +265,7 @@ class LiveStreamManager:
                 "partial_results": {},
                 "events": [],
                 "video_urls": [],
+                "stop_requested": False,
                 "started_at": now_iso,
                 "updated_at": now_iso,
             }
@@ -423,6 +425,33 @@ class LiveStreamManager:
                 "started_at": state["started_at"],
                 "updated_at": state["updated_at"],
             }
+
+    def request_stop(self, stream_id: str) -> bool:
+        """Signal an active swarm run to wrap up cleanly before its next ReAct turn."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            state = self._streams.get(stream_id)
+            if state is None:
+                return False
+            state["stop_requested"] = True
+            entry = {
+                "index": len(state["logs"]),
+                "agent": "System",
+                "message": "Stop requested by user — wrapping up cleanly after current step.",
+                "status": "warning",
+                "details": {},
+                "timestamp": now_iso,
+            }
+            state["logs"].append(entry)
+            state["updated_at"] = now_iso
+            state["events"].append({"type": "agent_log", "data": entry})
+            return True
+
+    def is_stop_requested(self, stream_id: Optional[str]) -> bool:
+        if not stream_id:
+            return False
+        with self._lock:
+            return bool((self._streams.get(stream_id) or {}).get("stop_requested"))
 
     def get_events_since(self, stream_id: str, cursor: int = 0) -> tuple[list[dict[str, Any]], str]:
         with self._lock:

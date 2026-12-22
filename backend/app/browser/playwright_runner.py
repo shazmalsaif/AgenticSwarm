@@ -368,10 +368,32 @@ class BrowserSession:
         self.invalidate_dom_cache()
         return True, None
 
+    def _sweep_scroll_reveal(self) -> None:
+        """Quickly scroll down/up once during pre-flight so opacity:0 scroll-reveal elements mount."""
+        if self.page is None or not hasattr(self.page, "evaluate"):
+            return
+        try:
+            self.page.evaluate(
+                """async () => {
+                    const maxScroll = Math.max(0, (document.body ? document.body.scrollHeight : 0) - window.innerHeight);
+                    if (maxScroll <= window.innerHeight * 0.15) return;
+                    for (let i = 1; i <= 4; i++) {
+                        window.scrollTo({ top: Math.round((maxScroll * i) / 4), behavior: 'instant' });
+                        await new Promise(r => requestAnimationFrame(r));
+                    }
+                    window.scrollTo({ top: 0, behavior: 'instant' });
+                    await new Promise(r => requestAnimationFrame(r));
+                }"""
+            )
+        except Exception:
+            pass
+
     def run_preflight(self) -> dict[str, Any]:
         """Run once after initial goto: dismiss #intro-overlay loudly (never optional) and capture Frame 0."""
         stream_mgr = get_stream_manager()
         ok, err_detail = self._dismiss_intro_overlay()
+        if ok:
+            self._sweep_scroll_reveal()
         self.invalidate_dom_cache()
         live_state, _, _ = self.observe(force_refresh=True)
         shot_b64, _ = PlaywrightRunner._highlight_and_capture(
@@ -459,7 +481,7 @@ class BrowserSession:
             )
         return live_state
 
-    def ensure_no_blocking_overlay(self, goal_text: str = "") -> Optional[str]:
+    def ensure_no_blocking_overlay(self, goal_text: str = "", action_name: Optional[str] = None) -> Optional[str]:
         """
         Pre-action guard: if a blocking overlay/dialog covers interaction, handle it first.
         Never ignores #intro-overlay. Returns remaining blocking overlay descriptor if still blocked.
@@ -482,9 +504,23 @@ class BrowserSession:
                 return None
 
         goal_low = (goal_text or "").lower()
-        is_modal_goal = any(tok in goal_low for tok in ("modal", "dialog", "popup", "drawer", "overlay"))
+        act_low = (action_name or "").strip().lower()
+        is_modal_goal = any(
+            tok in goal_low
+            for tok in ("modal", "dialog", "popup", "drawer", "overlay", "lightbox")
+        )
         if is_modal_goal:
             return None
+        if act_low and (
+            any(act_low in str(o.get("text") or "").lower() for o in overlays)
+            or bool(re.search(r"\b(close|dismiss|cancel|prev|previous|next|back|send|submit)\b", act_low))
+        ):
+            return None
+        for ov in overlays:
+            ov_hay = f"{ov.get('id') or ''} {ov.get('text') or ''}".lower()
+            ov_tokens = {t for t in re.findall(r"[a-z]{4,}", ov_hay)}
+            if any(tok in goal_low for tok in ov_tokens):
+                return None
 
         # Non-goal blocking modal/cookie banner: try dismissing once cleanly
         if hasattr(self.page, "get_by_role"):
@@ -535,11 +571,33 @@ class BrowserSession:
     def invalidate_dom_cache(self) -> None:
         self._cached_dom_hash = None
 
-    def record_tested_element(self, role: Optional[str], name: Optional[str]) -> None:
+    def record_tested_element(
+        self,
+        role: Optional[str],
+        name: Optional[str],
+        nth: Optional[int] = None,
+        action_type: Optional[str] = None,
+    ) -> None:
         """Mark an interactive element as exercised during this session."""
-        key = BrowserToolkit.element_coverage_key(role, name)
+        eff_role = role
+        if not eff_role:
+            if action_type == "fill":
+                eff_role = "textbox"
+            elif action_type == "select":
+                eff_role = "combobox"
+        added = False
+        key = BrowserToolkit.element_coverage_key(eff_role, name, nth)
         if key and key not in self.tested_elements:
             self.tested_elements.add(key)
+            added = True
+        clean_name = (name or "").strip().lower()
+        if clean_name:
+            target_suffix = f":{clean_name}#{int(nth)}" if (nth is not None and int(nth) > 0) else f":{clean_name}"
+            for disc_key in list(self.discovered_elements.keys()):
+                if disc_key.endswith(target_suffix) and disc_key not in self.tested_elements:
+                    self.tested_elements.add(disc_key)
+                    added = True
+        if added:
             self.invalidate_dom_cache()
 
     def get_coverage_summary(self) -> dict[str, Any]:
@@ -564,16 +622,21 @@ class BrowserSession:
                 self.cache_hits += 1
                 return self._cached_state, self._cached_llm_summary, True
 
-        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=80)
+        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=250)
         cur_url = str(state.get("url") or "").strip()
         if cur_url and cur_url not in self.visited_urls:
             self.visited_urls.append(cur_url)
         for el in state.get("interactive_elements") or []:
+            if BrowserToolkit.is_unclickable_or_loading(el):
+                continue
             role = str(el.get("role") or "button")
             name = str(el.get("name") or "").strip()
-            key = BrowserToolkit.element_coverage_key(role, name)
+            nth = el.get("nth")
+            same_cnt = int(el.get("same_name_count") or 1)
+            key = BrowserToolkit.element_coverage_key(role, name, nth)
             if key and key not in self.discovered_elements:
-                self.discovered_elements[key] = f"{role}: {name[:60]}"
+                label = f"{role}: {name[:60]} (#{int(nth)})" if (same_cnt > 1 and nth is not None) else f"{role}: {name[:60]}"
+                self.discovered_elements[key] = label
         summary = BrowserToolkit.format_live_state_for_llm(state, tested_keys=self.tested_elements)
         self._cached_dom_hash = str(state.get("dom_hash") or "")
         self._cached_state = state
@@ -659,7 +722,7 @@ class BrowserSession:
             return step_res, ev.model_dump()
 
         # Pre-action blocking overlay guard
-        blocker = self.ensure_no_blocking_overlay(goal_text=goal_text)
+        blocker = self.ensure_no_blocking_overlay(goal_text=goal_text, action_name=action.name)
         if blocker:
             err_msg = f"Blocking overlay '{blocker}' intercepts pointer events before step {step_number}."
             self.invalidate_dom_cache()
@@ -729,6 +792,7 @@ class BrowserSession:
                     role=action.role,
                     name=action.name,
                     selector=action.selector,
+                    nth=action.nth,
                 )
                 first_pre = pre_loc.first if hasattr(pre_loc, "first") else pre_loc
                 if hasattr(first_pre, "bounding_box"):
@@ -754,9 +818,23 @@ class BrowserSession:
             )
             if action.action_type in ("click", "fill", "press", "select", "scroll"):
                 self._wait_for_dom_paint()
+                if (
+                    action.action_type == "click"
+                    and hasattr(self.page, "wait_for_load_state")
+                    and re.search(
+                        r"\b(send|submit|save|post|login|sign\s*in|sign\s*up|register|apply|confirm|checkout|pay)\b",
+                        f"{action.name or ''} {action.description or ''}",
+                        re.I,
+                    )
+                ):
+                    try:
+                        self.page.wait_for_load_state("networkidle", timeout=2500)
+                    except Exception:
+                        pass
+                    self._wait_for_dom_paint()
 
             if action.name:
-                self.record_tested_element(action.role, action.name)
+                self.record_tested_element(action.role, action.name, action.nth, action_type=action.action_type)
             delta = self.collector.get_step_delta(pre_cursor)
             post_hash = BrowserToolkit.compute_page_fingerprint(self.page)
             dom_changed = bool(pre_hash and post_hash and pre_hash != post_hash)
@@ -1087,6 +1165,7 @@ class PlaywrightRunner:
                     role=action.role,
                     name=action.name,
                     selector=used_selector or action.selector,
+                    nth=getattr(action, "nth", None),
                 )
                 first_loc = loc.first if hasattr(loc, "first") else loc
                 if hasattr(first_loc, "bounding_box"):
@@ -1238,7 +1317,7 @@ class PlaywrightRunner:
             )
             target_desc = selector or action.value or action.description or action.action_type
             log_status = "success" if status == "passed" else "error"
-            msg = f"{scenario_id} Step {action.step_number}: {action.action_type.upper()} {target_desc} -> {status.upper()} ({duration_ms:.0f}ms)"
+            msg = f"{scenario_id} Step {action.step_number}/{total_steps}: {action.action_type.upper()} {target_desc} -> {status.upper()} ({duration_ms:.0f}ms)"
             if error_message:
                 msg += f" | {error_message[:100]}"
-            stream_mgr.push_log(stream_id, "Navigator Agent", msg, status=log_status)
+            stream_mgr.push_log(stream_id, "Navigator", msg, status=log_status)

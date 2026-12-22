@@ -18,7 +18,7 @@ class UserPersona(BaseModel):
 
     persona_id: str = Field(..., description="Unique persona identifier (e.g., PRS-01)")
     name: str = Field(..., description="Descriptive persona name")
-    role: str = Field(..., description="Functional role (e.g., Standard Shopper, Chaos Explorer)")
+    role: str = Field(..., description="Functional role matching the live application (e.g., Portfolio Visitor, Job Applicant, Form Submitter)")
     behavior_profile: str = Field(..., description="Interaction style (e.g., methodical, chaotic_edge_tester, keyboard_only)")
     goals: list[str] = Field(default_factory=list, description="Primary testing goals for this persona")
     synthetic_data: dict[str, Any] = Field(
@@ -42,6 +42,7 @@ class PersonaGraphState(TypedDict, total=False):
 
     target_url: str
     app_context: Optional[str]
+    persona_brief: Optional[str]
     test_plan: Optional[Any]
     count: int
     bounded_count: int
@@ -58,9 +59,11 @@ class PersonaAgent:
     """
 
     SYSTEM_PROMPT = (
-        "You are the Persona Architect Agent for AgentSwarm. Generate synthetic, "
-        "non-real QA testing personas with safe synthetic test inputs and distinct behavioral "
-        "patterns to uncover regressions, broken selectors, and validation bugs."
+        "You are the on-demand Persona Architect Agent for AgentSwarm. Generate ONLY the specific "
+        "synthetic, non-real QA persona(s) requested by PlannerSupervisor for the actual live application "
+        "described in Application Context and Supervisor Request. Strictly ground roles and synthetic_data "
+        "in the visible site DOM — NEVER invent unrelated domains (no e-commerce checkout, shoppers, or "
+        "login credentials unless actually present on the page)."
     )
 
     def __init__(
@@ -87,10 +90,12 @@ class PersonaAgent:
                     "human",
                     "Target URL: {target_url}\n"
                     "Requested Persona Count: {bounded_count}\n"
+                    "Supervisor Request (Persona Brief): {persona_brief}\n"
                     "Available Scenario IDs: {scenario_ids_text}\n"
-                    "Application Context: {app_context}\n\n"
-                    "Generate diverse QA personas including a happy-path user, an edge-case/chaos explorer, "
-                    "and an accessibility/keyboard navigator. Ensure all credentials in synthetic_data are clearly synthetic.",
+                    "Application Context:\n{app_context}\n\n"
+                    "Generate {bounded_count} targeted synthetic QA persona(s) matching the Supervisor Request "
+                    "and live application context. Ensure all inputs in synthetic_data are clearly synthetic "
+                    "and directly fit the visible form fields/workflows.",
                 ),
             ]
         )
@@ -147,6 +152,10 @@ class PersonaAgent:
         bounded_count = state["bounded_count"]
         scenario_ids = state["scenario_ids"]
         app_context = (state.get("app_context") or "Standard web application")[:3000]
+        persona_brief = (
+            state.get("persona_brief")
+            or "Create synthetic persona matching visible forms and interactions on this site"
+        ).strip()
 
         if self._chain:
             try:
@@ -154,6 +163,7 @@ class PersonaAgent:
                     {
                         "target_url": target_url,
                         "bounded_count": bounded_count,
+                        "persona_brief": persona_brief,
                         "scenario_ids_text": ", ".join(scenario_ids),
                         "app_context": app_context,
                     }
@@ -161,10 +171,15 @@ class PersonaAgent:
                 suite.target_url = target_url
                 return {"persona_suite": suite}
             except Exception as exc:
-                logger.warning("[PersonaAgent] LangChain generation failed, using deterministic fallback: %s", exc)
+                logger.warning("[PersonaAgent] LangChain generation failed (returning empty suite): %s", exc)
 
-        suite = self._build_fallback_personas(target_url, scenario_ids, bounded_count)
-        return {"persona_suite": suite}
+        return {
+            "persona_suite": PersonaSuiteResult(
+                target_url=target_url,
+                personas=[],
+                generated_by="none",
+            )
+        }
 
     def build_persona_graph(self):
         """Build and compile the internal LangGraph workflow for persona synthesis."""
@@ -182,122 +197,64 @@ class PersonaAgent:
         target_url: str,
         app_context: Optional[str] = None,
         test_plan: Optional[Any] = None,
-        count: int = 3,
+        count: int = 2,
+        persona_brief: Optional[str] = None,
     ) -> PersonaSuiteResult:
         """Execute the compiled LangGraph persona workflow and return PersonaSuiteResult."""
         result_state = self._graph.invoke(
             {
                 "target_url": target_url,
                 "app_context": app_context,
+                "persona_brief": persona_brief,
                 "test_plan": test_plan,
                 "count": count,
             }
         )
         return result_state["persona_suite"]
 
-    @staticmethod
-    def _build_fallback_personas(
-        target_url: str,
-        scenario_ids: list[str],
-        count: int,
-    ) -> PersonaSuiteResult:
-        primary_scn = scenario_ids[0]
-        all_scns = scenario_ids[:4]
-        templates = [
-            UserPersona(
-                persona_id="PRS-01",
-                name="Methodical Happy-Path User",
-                role="Standard Customer / Registered User",
-                behavior_profile="methodical",
-                goals=[
-                    "Complete primary user flow without deviations",
-                    "Verify expected confirmation states and navigation transitions",
-                ],
-                synthetic_data={
-                    "email": "synthetic.happy@agentswarm.dev",
-                    "full_name": "Alex Synthetic",
-                    "viewport": {"width": 1440, "height": 900},
-                },
-                target_scenarios=all_scns,
-                risk_focus="Broken primary CTAs, API 500 errors, or stalled workflows",
-            ),
-            UserPersona(
-                persona_id="PRS-02",
-                name="Edge-Case & Chaos Explorer",
-                role="Adversarial QA Boundary Tester",
-                behavior_profile="chaotic_edge_tester",
-                goals=[
-                    "Submit empty, malformed, and boundary-length form inputs",
-                    "Rapidly double-click interactive buttons and toggle tabs mid-request",
-                ],
-                synthetic_data={
-                    "email": "invalid-email-format",
-                    "short_password": "12",
-                    "long_name": "X" * 120,
-                    "viewport": {"width": 1280, "height": 720},
-                },
-                target_scenarios=scenario_ids[1:] if len(scenario_ids) > 1 else [primary_scn],
-                risk_focus="Unhandled 422 JSON payloads, race conditions, and UI state corruption",
-            ),
-            UserPersona(
-                persona_id="PRS-03",
-                name="Accessibility & Keyboard Navigator",
-                role="Assistive Technology User",
-                behavior_profile="keyboard_accessibility",
-                goals=[
-                    "Locate interactive controls strictly via ARIA roles and accessible labels",
-                    "Verify focus traps, modal Escape handling, and mobile viewport layout",
-                ],
-                synthetic_data={
-                    "email": "a11y.qa@agentswarm.dev",
-                    "full_name": "Jordan Aria",
-                    "viewport": {"width": 390, "height": 844},
-                },
-                target_scenarios=all_scns,
-                risk_focus="Missing ARIA roles, unlabeled buttons, and brittle CSS class dependencies",
-            ),
-            UserPersona(
-                persona_id="PRS-04",
-                name="Unauthenticated Guest Explorer",
-                role="Anonymous Visitor",
-                behavior_profile="session_boundary",
-                goals=[
-                    "Probe protected routes without an active JWT session",
-                    "Verify clean sign-in prompts and zero silent console exceptions",
-                ],
-                synthetic_data={
-                    "token": None,
-                    "viewport": {"width": 1366, "height": 768},
-                },
-                target_scenarios=[primary_scn],
-                risk_focus="Auth guard leaks and unhandled 401 client errors",
-            ),
-        ]
-
-        return PersonaSuiteResult(
-            target_url=target_url,
-            personas=templates[:count],
-            generated_by="deterministic_fallback",
-        )
-
     def run_node(self, state: dict[str, Any]) -> dict[str, Any]:
-        """LangGraph parent-graph node entrypoint for persona generation."""
+        """LangGraph parent-graph node entrypoint for Supervisor-requested on-demand personas."""
         target_url = state.get("target_url", "https://example.com")
         app_context = state.get("app_context") or state.get("dom_summary") or state.get("dom_snapshot")
         test_plan = state.get("test_plan")
-        count = int(state.get("persona_count", 3))
+        persona_brief = state.get("persona_request") or state.get("persona_brief")
+        if persona_brief:
+            count = max(1, min(int(state.get("persona_count", 2)), 2))
+        else:
+            count = max(1, min(int(state.get("persona_count", 2)), 8))
         suite = self.generate_personas(
             target_url=target_url,
             app_context=app_context,
             test_plan=test_plan,
             count=count,
+            persona_brief=str(persona_brief) if persona_brief else None,
         )
+        existing_dict = state.get("personas") or {}
+        if hasattr(existing_dict, "model_dump"):
+            existing_dict = existing_dict.model_dump()
+        existing_list = [p for p in (existing_dict.get("personas") or []) if isinstance(p, dict)]
+        merged: list[dict[str, Any]] = list(existing_list)
+        seen_ids = {str(p.get("persona_id") or "").lower() for p in merged if p.get("persona_id")}
+        seen_names = {str(p.get("name") or "").strip().lower() for p in merged if p.get("name")}
+        for new_p in suite.model_dump().get("personas") or []:
+            if not isinstance(new_p, dict):
+                continue
+            pid = str(new_p.get("persona_id") or "").lower()
+            pname = str(new_p.get("name") or "").strip().lower()
+            if (pid and pid in seen_ids) or (pname and pname in seen_names):
+                continue
+            merged.append(new_p)
+            if pid:
+                seen_ids.add(pid)
+            if pname:
+                seen_names.add(pname)
+        merged_suite = {
+            "target_url": target_url,
+            "personas": merged,
+            "generated_by": suite.generated_by,
+        }
         return {
-            "personas": suite.model_dump(),
+            "personas": merged_suite,
+            "persona_request": None,
             "current_agent": "persona",
         }
-
-
-def persona_node(state: dict[str, Any]) -> dict[str, Any]:
-    """Functional LangGraph node wrapper around PersonaAgent."""
-    return PersonaAgent().run_node(state)
