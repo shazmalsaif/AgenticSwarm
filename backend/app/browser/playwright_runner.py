@@ -9,6 +9,7 @@ import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
@@ -810,12 +811,80 @@ class BrowserSession:
 
         pre_cursor = self.collector.mark_step_cursor()
         pre_hash = BrowserToolkit.compute_page_fingerprint(self.page)
+        before_pages = list(getattr(self.context, "pages", []) or []) if self.context is not None else []
+        prev_url = live_url
+        target_origin = urlparse(self.target_url).netloc.lower()
+        external_note: Optional[str] = None
+        external_shot_b64: Optional[str] = None
+        step_display_url: Optional[str] = None
         try:
             action_status, used_selector = BrowserToolkit.execute_playwright_action(
                 page=self.page,
                 action=action,
                 target_url=self.target_url,
             )
+            if action.action_type == "click":
+                after_pages = list(getattr(self.context, "pages", []) or []) if self.context is not None else []
+                new_pages = [p for p in after_pages if p not in before_pages]
+                if new_pages:
+                    popup = new_pages[-1]
+                    if hasattr(popup, "wait_for_load_state"):
+                        try:
+                            popup.wait_for_load_state("domcontentloaded", timeout=4000)
+                        except Exception:
+                            pass
+                    popup_url = str(getattr(popup, "url", "") or "")
+                    external_shot_b64, _ = PlaywrightRunner._highlight_and_capture(
+                        page=popup,
+                        action=None,
+                        used_selector=None,
+                        step_number=step_number,
+                        total_steps=max_steps,
+                        scenario_title=goal_title,
+                        target_url=popup_url or prev_url,
+                        status="passed",
+                    )
+                    if not external_shot_b64:
+                        external_shot_b64 = EvidenceCollector.capture_screenshot_base64(popup)
+                    for p in new_pages:
+                        if hasattr(p, "close"):
+                            try:
+                                p.close()
+                            except Exception:
+                                pass
+                    if hasattr(self.page, "bring_to_front"):
+                        try:
+                            self.page.bring_to_front()
+                        except Exception:
+                            pass
+                    step_display_url = popup_url or prev_url
+                    external_note = f"Opened new tab -> {popup_url or '(unknown)'} (verified & closed)"
+                else:
+                    post_url = str(getattr(self.page, "url", "") or "")
+                    post_origin = urlparse(post_url).netloc.lower()
+                    if target_origin and post_origin and post_origin != target_origin and post_url.startswith(("http://", "https://")):
+                        external_shot_b64 = EvidenceCollector.capture_screenshot_base64(self.page)
+                        step_display_url = post_url
+                        if hasattr(self.page, "go_back"):
+                            try:
+                                self.page.go_back(wait_until="domcontentloaded", timeout=8000)
+                            except Exception:
+                                pass
+                        after_back_origin = urlparse(str(getattr(self.page, "url", "") or "")).netloc.lower()
+                        if after_back_origin and after_back_origin != target_origin and hasattr(self.page, "goto"):
+                            try:
+                                self.page.goto(prev_url or self.target_url, wait_until="domcontentloaded", timeout=self.config.navigation_timeout_ms)
+                            except Exception:
+                                pass
+                        self._wait_for_dom_paint()
+                        self.invalidate_dom_cache()
+                        external_note = f"Navigated off-origin -> {post_url} (verified & returned to app)"
+            if external_note:
+                action = action.model_copy(
+                    update={"description": f"{action.description} | {external_note}".strip(" |")}
+                )
+                if self.stream_id:
+                    stream_mgr.push_log(self.stream_id, "Navigator", f"{goal_id}: {external_note}", status="info")
             if action.action_type in ("click", "fill", "press", "select", "scroll"):
                 self._wait_for_dom_paint()
                 if (
@@ -909,29 +978,34 @@ class BrowserSession:
                 )
                 return step_res, ev.model_dump()
 
-            shot_b64, target_box = PlaywrightRunner._highlight_and_capture(
-                page=self.page,
-                action=action,
-                used_selector=used_selector,
-                step_number=step_number,
-                total_steps=max_steps,
-                scenario_title=goal_title,
-                target_url=current_url,
-                status="passed",
-                fallback_box=pre_box,
-            )
+            if external_shot_b64:
+                shot_b64 = external_shot_b64
+                target_box = None
+            else:
+                shot_b64, target_box = PlaywrightRunner._highlight_and_capture(
+                    page=self.page,
+                    action=action,
+                    used_selector=used_selector,
+                    step_number=step_number,
+                    total_steps=max_steps,
+                    scenario_title=goal_title,
+                    target_url=current_url,
+                    status="passed",
+                    fallback_box=pre_box,
+                )
+            emitted_url = step_display_url or current_url
             step_res = NavigationStepResult(
                 step_number=step_number,
                 action=action,
                 status="passed",
                 duration_ms=elapsed,
-                current_url=current_url,
+                current_url=emitted_url,
                 http_status=action_status if action_status is not None else self.collector.last_http_status,
                 console_errors=list(delta["console_errors"]),
                 network_failures=list(delta["network_failures"]),
                 screenshot_b64=shot_b64,
                 target_box=target_box,
-                dom_changed=dom_changed,
+                dom_changed=dom_changed or bool(external_note),
             )
             PlaywrightRunner.emit_step_telemetry(
                 self.trace_manager,
@@ -944,7 +1018,7 @@ class BrowserSession:
                 status="passed",
                 duration_ms=elapsed,
                 selector=used_selector or action.selector,
-                current_url=current_url,
+                current_url=emitted_url,
                 screenshot_b64=shot_b64,
                 target_box=target_box,
                 execution_mode="playwright",

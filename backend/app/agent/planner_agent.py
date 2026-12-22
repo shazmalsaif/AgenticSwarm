@@ -94,7 +94,12 @@ class PlannerMemory(BaseModel):
                 lines.append(f"- {issue}")
         return "\n".join(lines)
 
-    def to_test_plan_dict(self, target_url: str, generated_by: str = "langchain") -> dict[str, Any]:
+    def to_test_plan_dict(
+        self,
+        target_url: str,
+        generated_by: str = "langchain",
+        summary_override: Optional[str] = None,
+    ) -> dict[str, Any]:
         goals: list[dict[str, Any]] = []
         scenarios: list[dict[str, Any]] = []
         for idx, item in enumerate(self.checklist, start=1):
@@ -107,6 +112,8 @@ class PlannerMemory(BaseModel):
                     "objective": item.title,
                     "category": "e2e",
                     "priority": "high" if idx <= 2 else "medium",
+                    "status": item.status,
+                    "result_note": item.result_note,
                     "success_criteria": status_note,
                     "steps": [],
                 }
@@ -117,15 +124,18 @@ class PlannerMemory(BaseModel):
                     "title": item.title,
                     "category": "e2e",
                     "priority": "high" if idx <= 2 else "medium",
+                    "status": item.status,
+                    "result_note": item.result_note,
                     "description": status_note,
                     "preconditions": ["Single continuous browser session ready on target URL"],
                     "steps": [],
                     "expected_result": status_note,
                 }
             )
+        summary_text = (summary_override or "").strip() or f"Adaptive ReAct QA plan ({len(self.checklist)} task(s))"
         return {
             "target_url": target_url,
-            "summary": f"Adaptive ReAct QA plan ({len(self.checklist)} task(s))",
+            "summary": summary_text,
             "goals": goals,
             "scenarios": scenarios,
             "generated_by": generated_by,

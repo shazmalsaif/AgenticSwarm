@@ -1680,6 +1680,263 @@ def test_stop_request_and_duration_ceiling_halt_swarm_cleanly() -> None:
     assert len(nav.calls) == 0
 
 
+def test_external_popup_tab_verified_captured_and_closed() -> None:
+    from unittest.mock import patch
+    from backend.app.agent.navigator_agent import BrowserAction
+    from backend.app.browser.browser_tools import BrowserToolkit
+    from backend.app.browser.playwright_runner import BrowserSession
+
+    events: list[str] = []
+
+    class _FakePopup:
+        url = "https://github.com/shazmalsaif"
+
+        def wait_for_load_state(self, *args, **kwargs):
+            events.append("popup:wait_load")
+
+        def screenshot(self, **kwargs):
+            events.append("popup:screenshot")
+            return b"fake-jpeg-bytes"
+
+        def close(self):
+            events.append("popup:close")
+
+    class _FakeContext:
+        def __init__(self, main_page) -> None:
+            self.pages = [main_page]
+
+    class _FakeMainPage:
+        def __init__(self) -> None:
+            self.url = "https://www.shazamalsaif.dev/"
+            self.context = _FakeContext(self)
+
+        def bring_to_front(self):
+            events.append("main:bring_to_front")
+
+    main_page = _FakeMainPage()
+    session = BrowserSession("https://www.shazamalsaif.dev/", injected_page=main_page)
+    session.page = main_page
+    session.context = main_page.context
+
+    def _fake_exec(page, action, target_url):
+        page.context.pages.append(_FakePopup())
+        return None, "getByRole('link', { name: \"GITHUB\" })"
+
+    action = BrowserAction(
+        step_number=1,
+        action_type="click",
+        locator_strategy="role",
+        role="link",
+        name="GITHUB",
+        selector="getByRole('link', { name: \"GITHUB\" })",
+        description="Click GitHub link",
+    )
+    with patch.object(BrowserToolkit, "execute_playwright_action", side_effect=_fake_exec):
+        res, fail = session.execute_single_action(
+            goal_id="T9",
+            goal_title="External Links",
+            action=action,
+            step_number=1,
+            max_steps=1,
+        )
+    assert fail is None
+    assert res.status == "passed"
+    assert res.current_url == "https://github.com/shazmalsaif"
+    assert "Opened new tab -> https://github.com/shazmalsaif (verified & closed)" in res.action.description
+    assert res.screenshot_b64 and res.screenshot_b64.startswith("data:image/jpeg;base64,")
+    assert "popup:wait_load" in events
+    assert "popup:screenshot" in events
+    assert "popup:close" in events
+    assert "main:bring_to_front" in events
+
+
+def test_off_origin_same_tab_click_auto_returns_to_app() -> None:
+    from unittest.mock import patch
+    from backend.app.agent.navigator_agent import BrowserAction
+    from backend.app.browser.browser_tools import BrowserToolkit
+    from backend.app.browser.playwright_runner import BrowserSession
+
+    events: list[str] = []
+
+    class _FakeContext:
+        def __init__(self, p) -> None:
+            self.pages = [p]
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://www.shazamalsaif.dev/"
+            self.context = _FakeContext(self)
+
+        def screenshot(self, **kwargs):
+            events.append(f"shot:{self.url}")
+            return b"fake-jpeg"
+
+        def go_back(self, **kwargs):
+            events.append("go_back")
+            self.url = "https://www.shazamalsaif.dev/"
+
+    page = _FakePage()
+    session = BrowserSession("https://www.shazamalsaif.dev/", injected_page=page)
+    session.page = page
+    session.context = page.context
+
+    def _fake_exec(page, action, target_url):
+        page.url = "https://facebook.com/profile"
+        return None, "getByRole('link', { name: \"Facebook\" })"
+
+    action = BrowserAction(
+        step_number=1,
+        action_type="click",
+        locator_strategy="role",
+        role="link",
+        name="Facebook",
+        selector="getByRole('link', { name: \"Facebook\" })",
+        description="Click Facebook",
+    )
+    with patch.object(BrowserToolkit, "execute_playwright_action", side_effect=_fake_exec):
+        res, fail = session.execute_single_action(
+            goal_id="T10",
+            goal_title="Social Links",
+            action=action,
+            step_number=1,
+            max_steps=1,
+        )
+    assert fail is None
+    assert res.status == "passed"
+    assert res.current_url == "https://facebook.com/profile"
+    assert "Navigated off-origin -> https://facebook.com/profile (verified & returned to app)" in res.action.description
+    assert "go_back" in events
+    assert page.url == "https://www.shazamalsaif.dev/"
+    assert "shot:https://facebook.com/profile" in events
+
+
+def test_post_action_runtime_error_inside_modal_triages_as_console_exception() -> None:
+    from backend.app.agent.triage_agent import TriageAgent
+
+    item = TriageAgent._coerce_evidence(
+        {
+            "failure_id": "T11-STEP-1",
+            "target_url": "https://www.shazamalsaif.dev/#work",
+            "blocking_overlay": "#project-modal",
+            "error_message": "Runtime error after Test the VIEW CODE REPOSITORY link: Failed to execute 'querySelector' on 'Document': 'https://github.com/shazmalsaif' is not a valid selector.",
+            "console_errors": ["SyntaxError: Failed to execute 'querySelector' on 'Document'"],
+        }
+    )
+    diag = TriageAgent._classify_deterministically(item)
+    assert diag.category == "CONSOLE_EXCEPTION"
+    assert diag.needs_healing is False
+    assert diag.recommended_next_agent == "human_review"
+
+
+def test_is_visible_js_checks_ancestors_and_aria_hidden() -> None:
+    from backend.app.browser.browser_tools import _INTERACTIVE_COLLECT_JS
+
+    for token in (
+        "checkVisibility",
+        "parentElement",
+        "aria-hidden",
+        "inert",
+        "pointerEvents === 'none'",
+        "acs.position === 'fixed'",
+    ):
+        assert token in _INTERACTIVE_COLLECT_JS, f"Missing visibility check token: {token}"
+
+
+def test_run_result_summaries_and_persistence_roundtrip() -> None:
+    from datetime import datetime, timezone
+    from backend.app.agent.planner_agent import ChecklistItem, PlannerMemory
+    from backend.app.api import test_runs as tr
+    from backend.app.services.persistence_service import PersistenceService
+
+    assert not hasattr(tr, "_TEST_RUNS")
+    assert not hasattr(tr, "_STORE_LOCK")
+
+    mem = PlannerMemory(
+        checklist=[
+            ChecklistItem(id="T1", title="Theme toggle", status="done", result_note="Switched cleanly"),
+            ChecklistItem(id="T2", title="Project repo link", status="failed", result_note="JS querySelector error"),
+        ]
+    )
+    tp = mem.to_test_plan_dict(
+        "https://www.shazamalsaif.dev/",
+        generated_by="langchain:nova-2-lite",
+        summary_override="Verified theme & modals; found 1 JS selector error on repo link.",
+    )
+    assert tp["summary"] == "Verified theme & modals; found 1 JS selector error on repo link."
+    assert tp["goals"][0]["status"] == "done"
+    assert tp["goals"][1]["result_note"] == "JS querySelector error"
+
+    nav_results = [
+        {
+            "scenario_id": "T1",
+            "scenario_title": "Theme toggle",
+            "overall_status": "passed",
+            "steps": [{"step_number": 1, "action": {"action_type": "click", "description": "Toggle dark theme"}, "status": "passed", "duration_ms": 210.0}],
+        },
+        {
+            "scenario_id": "T2",
+            "scenario_title": "Project repo link",
+            "overall_status": "failed",
+            "steps": [
+                {"step_number": 1, "action": {"action_type": "click", "description": "Click repo link"}, "status": "failed", "duration_ms": 480.0, "error_message": "querySelector failed", "screenshot_b64": "data:image/jpeg;base64,HUGE"},
+            ],
+        },
+        {
+            "scenario_id": "T3",
+            "scenario_title": "Media controls",
+            "overall_status": "passed",
+            "completion_reason": "Played cleanly",
+            "steps": [{"step_number": 1, "action": {"action_type": "click", "description": "Play"}, "status": "passed", "duration_ms": 150.0}],
+        },
+    ]
+    exec_sum, steps_sum, task_res = tr._build_run_result_summaries(
+        test_plan=tp,
+        planner_memory=mem.model_dump(),
+        navigation_results=nav_results,
+        coverage_summary={"total_tested": 18, "total_discovered": 24, "visited_urls": ["https://www.shazamalsaif.dev/"]},
+        failures_count=1,
+        healed_count=0,
+    )
+    assert steps_sum == {"total_steps": 3, "passed_steps": 2, "failed_steps": 1, "skipped_steps": 0}
+    assert "Verified theme & modals; found 1 JS selector error on repo link." in exec_sum
+    assert "2/3 steps passed, 1 failed, 18/24 controls tested, 1 finding(s) (0 healed)." in exec_sum
+    assert [t["id"] for t in task_res] == ["T1", "T2", "T3"]
+    assert [t["status"] for t in task_res] == ["passed", "failed", "passed"]
+    assert task_res[1]["steps"][0]["error_message"] == "querySelector failed"
+    assert "screenshot_b64" not in task_res[1]["steps"][0]
+
+    svc = PersistenceService(enable_db=False)
+    rec = tr.TestRunResponse(
+        id="run-persist-1",
+        target_url="https://www.shazamalsaif.dev/",
+        status="failed",
+        provider="bedrock",
+        model_name="nova-2-lite",
+        scenarios_count=3,
+        personas_count=0,
+        failures_count=1,
+        healed_count=0,
+        finding_ids=[],
+        test_plan=tp,
+        personas={},
+        navigation_results=nav_results,
+        triage_report={},
+        executive_summary=exec_sum,
+        coverage_summary={"total_tested": 18, "total_discovered": 24},
+        steps_summary=steps_sum,
+        task_results=task_res,
+        created_at=datetime.now(timezone.utc),
+    )
+    svc.save_test_run(rec)
+    loaded = tr.TestRunResponse.model_validate(svc.get_test_run("run-persist-1"))
+    assert loaded.executive_summary == exec_sum
+    assert loaded.steps_summary == steps_sum
+    assert len(loaded.task_results) == 3
+    assert len(svc.list_test_runs()) == 1
+    assert svc.delete_test_run("run-persist-1") is True
+    assert svc.get_test_run("run-persist-1") is None
+
+
 if __name__ == "__main__":
     test_closed_loop_healing_and_persona_assignment()
     test_real_bug_skips_healing_and_retry()
@@ -1710,4 +1967,9 @@ if __name__ == "__main__":
     test_multistep_healed_retry_targets_failed_step_with_regex()
     test_active_modal_scopes_dom_and_preserves_tail_sections()
     test_stop_request_and_duration_ceiling_halt_swarm_cleanly()
-    print("OK: 29/29 supervisor swarm tests passed")
+    test_external_popup_tab_verified_captured_and_closed()
+    test_off_origin_same_tab_click_auto_returns_to_app()
+    test_post_action_runtime_error_inside_modal_triages_as_console_exception()
+    test_is_visible_js_checks_ancestors_and_aria_hidden()
+    test_run_result_summaries_and_persistence_roundtrip()
+    print("OK: 34/34 supervisor swarm tests passed")

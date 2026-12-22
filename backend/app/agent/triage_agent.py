@@ -182,12 +182,17 @@ class TriageAgent:
                 ],
             )
 
-        has_overlay = bool(item.blocking_overlay) or any(
-            tok in err_low
-            for tok in ("intercepts pointer events", "blocking overlay", "intro-overlay", "other element would receive pointer")
-        ) or (
-            any(tok in err_low for tok in ("timeout", "not visible", "waiting for locator"))
-            and 'id="intro-overlay"' in dom_low
+        is_post_action_runtime_err = err_low.startswith("runtime error")
+        has_overlay = (not is_post_action_runtime_err) and (
+            bool(item.blocking_overlay)
+            or any(
+                tok in err_low
+                for tok in ("intercepts pointer events", "blocking overlay", "intro-overlay", "other element would receive pointer")
+            )
+            or (
+                any(tok in err_low for tok in ("timeout", "not visible", "waiting for locator"))
+                and 'id="intro-overlay"' in dom_low
+            )
         )
         if has_overlay:
             ov_name = item.blocking_overlay or ("#intro-overlay" if "intro-overlay" in (err_low + dom_low) else "visible modal/overlay")

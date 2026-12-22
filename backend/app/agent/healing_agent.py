@@ -704,7 +704,7 @@ def build_swarm_graph(
 
         def _finish(summary_msg: str, resolved_model: Optional[str] = None) -> dict[str, Any]:
             gen_by = f"langchain:{resolved_model}" if resolved_model else "langchain"
-            tp_dict = memory.to_test_plan_dict(target_url, generated_by=gen_by)
+            tp_dict = memory.to_test_plan_dict(target_url, generated_by=gen_by, summary_override=summary_msg)
             if raw_failures and not state.get("triage_report"):
                 history.append("supervisor->triage:prefilled_failures")
                 if stream_mgr and stream_id:

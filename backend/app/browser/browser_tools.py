@@ -33,10 +33,12 @@ const vh = window.innerHeight || 720;
 
 const isVisible = (el) => {
   if (!el || !el.isConnected) return false;
+  if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
   const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
   if (/\\b(skip-link|skip-to-content|sr-only|visually-hidden)\\b/.test(cls)) return false;
+  if (el.hidden || el.inert || el.getAttribute('aria-hidden') === 'true') return false;
   const cs = window.getComputedStyle(el);
-  if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+  if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05 || cs.pointerEvents === 'none') return false;
   if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || (cs.clipPath && /inset\\((50|100)%/.test(cs.clipPath))) return false;
   const rect = el.getBoundingClientRect();
   if (rect.width <= 1 || rect.height <= 1) return false;
@@ -44,6 +46,16 @@ const isVisible = (el) => {
     if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) return false;
   } else {
     if (rect.right + window.scrollX <= 0 || rect.bottom + window.scrollY <= 0) return false;
+  }
+  let anc = el.parentElement;
+  while (anc && anc !== document.documentElement) {
+    if (anc.hidden || anc.inert || anc.getAttribute('aria-hidden') === 'true') return false;
+    const acs = window.getComputedStyle(anc);
+    if (!acs || acs.display === 'none' || acs.visibility === 'hidden' || parseFloat(acs.opacity || '1') <= 0.05 || acs.pointerEvents === 'none') return false;
+    const ar = anc.getBoundingClientRect();
+    if ((acs.overflow === 'hidden' || acs.overflow === 'clip' || acs.overflowY === 'hidden' || acs.overflowX === 'hidden') && (ar.width <= 1 || ar.height <= 1)) return false;
+    if (acs.position === 'fixed' && (ar.right <= 0 || ar.bottom <= 0 || ar.left >= vw || ar.top >= vh)) return false;
+    anc = anc.parentElement;
   }
   return true;
 };
@@ -100,7 +112,7 @@ const collectOverlays = () => {
   const found = [];
   const seen = new Set();
   const addOverlay = (el, explicitSel, isIntro) => {
-    if (!el || seen.has(el) || !isVisible(el)) return;
+    if (!el || seen.has(el) || el.hidden || el.inert || el.getAttribute('aria-hidden') === 'true' || !isVisible(el)) return;
     const cs = window.getComputedStyle(el);
     if (cs.pointerEvents === 'none') return;
     seen.add(el);
@@ -143,7 +155,7 @@ const collectOverlays = () => {
 const overlays = collectOverlays();
 let activeModal = null;
 for (const m of document.querySelectorAll('[role="dialog"], [aria-modal="true"]')) {
-  if (m.id === 'agentswarm-live-highlight' || !isVisible(m)) continue;
+  if (m.id === 'agentswarm-live-highlight' || m.hidden || m.inert || m.getAttribute('aria-hidden') === 'true' || !isVisible(m)) continue;
   if (window.getComputedStyle(m).pointerEvents === 'none') continue;
   activeModal = m;
 }

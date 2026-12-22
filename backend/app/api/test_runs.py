@@ -5,7 +5,6 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
@@ -15,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent, build_swarm_graph
 from ..services.llm_service import list_available_models
+from ..services.persistence_service import get_persistence_service
 from ..browser.playwright_runner import (
     BrowserSession,
     PlaywrightRunConfig,
@@ -90,6 +90,10 @@ class TestRunResponse(BaseModel):
     video_urls: list[str] = Field(default_factory=list)
     triage_report: dict[str, Any]
     healing_report: Optional[dict[str, Any]] = None
+    executive_summary: str = ""
+    coverage_summary: dict[str, Any] = Field(default_factory=dict)
+    steps_summary: dict[str, int] = Field(default_factory=dict)
+    task_results: list[dict[str, Any]] = Field(default_factory=list)
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
 
@@ -104,16 +108,170 @@ class TestRunStartResponse(BaseModel):
     model_name: str
 
 
-_STORE_LOCK = Lock()
-_TEST_RUNS: dict[str, TestRunResponse] = {}
+def _build_run_result_summaries(
+    *,
+    test_plan: dict[str, Any],
+    planner_memory: dict[str, Any],
+    navigation_results: list[dict[str, Any]],
+    coverage_summary: dict[str, Any],
+    failures_count: int,
+    healed_count: int,
+) -> tuple[str, dict[str, int], list[dict[str, Any]]]:
+    """Deterministically aggregate step totals, task pass/fail outcomes, and executive summary."""
+    nav_by_id: dict[str, dict[str, Any]] = {}
+    nav_order: list[str] = []
+    total_steps = 0
+    passed_steps = 0
+    failed_steps = 0
+    skipped_steps = 0
+
+    for entry in navigation_results:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get("scenario_id") or "").strip() or f"TASK-{len(nav_order) + 1}"
+        nav_by_id[sid] = entry
+        if sid not in nav_order:
+            nav_order.append(sid)
+
+    checklist_items: list[dict[str, Any]] = []
+    raw_checklist = (planner_memory or {}).get("checklist") if isinstance(planner_memory, dict) else None
+    if isinstance(raw_checklist, list) and raw_checklist:
+        for item in raw_checklist:
+            if isinstance(item, dict) and item.get("id"):
+                checklist_items.append(
+                    {
+                        "id": str(item.get("id")),
+                        "title": str(item.get("title") or item.get("id")),
+                        "status": str(item.get("status") or "pending").lower(),
+                        "result_note": str(item.get("result_note") or "").strip(),
+                    }
+                )
+    else:
+        for g in (test_plan.get("goals") or []):
+            if isinstance(g, dict) and (g.get("goal_id") or g.get("scenario_id")):
+                gid = str(g.get("goal_id") or g.get("scenario_id"))
+                checklist_items.append(
+                    {
+                        "id": gid,
+                        "title": str(g.get("title") or gid),
+                        "status": str(g.get("status") or "pending").lower(),
+                        "result_note": str(g.get("result_note") or g.get("success_criteria") or "").strip(),
+                    }
+                )
+
+    seen_ids: set[str] = set()
+    task_results: list[dict[str, Any]] = []
+
+    def _compact_steps(raw_steps: list[Any]) -> tuple[list[dict[str, Any]], int, int, int]:
+        compact: list[dict[str, Any]] = []
+        p_cnt = f_cnt = s_cnt = 0
+        for s_idx, s in enumerate(raw_steps, start=1):
+            if not isinstance(s, dict):
+                continue
+            act = s.get("action") if isinstance(s.get("action"), dict) else {}
+            st = str(s.get("status") or "passed").lower()
+            if st == "passed":
+                p_cnt += 1
+            elif st == "failed":
+                f_cnt += 1
+            else:
+                s_cnt += 1
+            compact.append(
+                {
+                    "step_number": int(s.get("step_number") or s_idx),
+                    "action_type": str(act.get("action_type") or "step"),
+                    "description": str(act.get("description") or act.get("action_type") or f"Step {s_idx}"),
+                    "selector": str(s.get("failed_selector") or act.get("selector") or ""),
+                    "status": st,
+                    "duration_ms": float(s.get("duration_ms") or 0.0),
+                    "current_url": str(s.get("current_url") or ""),
+                    "error_message": str(s.get("error_message") or "") or None,
+                }
+            )
+        return compact, p_cnt, f_cnt, s_cnt
+
+    for item in checklist_items:
+        gid = item["id"]
+        seen_ids.add(gid)
+        nav = nav_by_id.get(gid) or {}
+        compact, p_cnt, f_cnt, s_cnt = _compact_steps(list(nav.get("steps") or []))
+        total_steps += len(compact)
+        passed_steps += p_cnt
+        failed_steps += f_cnt
+        skipped_steps += s_cnt
+
+        raw_status = item["status"]
+        if f_cnt > 0 and raw_status != "done":
+            eff_status = "failed"
+        elif raw_status == "done" or (p_cnt > 0 and f_cnt == 0):
+            eff_status = "passed"
+        elif raw_status in ("failed", "blocked", "pending", "in_progress"):
+            eff_status = raw_status
+        else:
+            eff_status = "pending"
+
+        note = item["result_note"] or str(nav.get("completion_reason") or "").strip()
+        task_results.append(
+            {
+                "id": gid,
+                "title": item["title"] or str(nav.get("scenario_title") or gid),
+                "status": eff_status,
+                "result_note": note,
+                "steps_passed": p_cnt,
+                "steps_failed": f_cnt,
+                "steps": compact,
+            }
+        )
+
+    for sid in nav_order:
+        if sid in seen_ids:
+            continue
+        nav = nav_by_id[sid]
+        compact, p_cnt, f_cnt, s_cnt = _compact_steps(list(nav.get("steps") or []))
+        total_steps += len(compact)
+        passed_steps += p_cnt
+        failed_steps += f_cnt
+        skipped_steps += s_cnt
+        nav_status = str(nav.get("overall_status") or "").lower()
+        eff_status = "failed" if (f_cnt > 0 or nav_status == "failed") else ("passed" if p_cnt > 0 else (nav_status or "pending"))
+        task_results.append(
+            {
+                "id": sid,
+                "title": str(nav.get("scenario_title") or sid),
+                "status": eff_status,
+                "result_note": str(nav.get("completion_reason") or "").strip(),
+                "steps_passed": p_cnt,
+                "steps_failed": f_cnt,
+                "steps": compact,
+            }
+        )
+
+    steps_summary = {
+        "total_steps": total_steps,
+        "passed_steps": passed_steps,
+        "failed_steps": failed_steps,
+        "skipped_steps": skipped_steps,
+    }
+    cov_tested = int(coverage_summary.get("total_tested") or 0)
+    cov_disc = int(coverage_summary.get("total_discovered") or 0)
+    metrics_tail = (
+        f"{passed_steps}/{total_steps} steps passed, {failed_steps} failed, "
+        f"{cov_tested}/{cov_disc} controls tested, "
+        f"{failures_count} finding(s) ({healed_count} healed)."
+    )
+    planner_sum = str(test_plan.get("summary") or "").strip()
+    if planner_sum and not planner_sum.lower().startswith("adaptive react qa plan"):
+        executive_summary = f"{planner_sum} | {metrics_tail}"
+    else:
+        executive_summary = f"Run finished: {metrics_tail}"
+    return executive_summary, steps_summary, task_results
 
 
 def _get_or_404(run_id: str) -> TestRunResponse:
-    with _STORE_LOCK:
-        run = _TEST_RUNS.get(run_id)
-    if not run:
+    record = get_persistence_service().get_test_run(run_id)
+    if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Test run '{run_id}' not found")
-    return run
+    return TestRunResponse.model_validate(record)
 
 
 def _resolve_target_url(project_id: Optional[str], explicit_url: Optional[str]) -> str:
@@ -290,11 +448,24 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         if ta.get("video_url") and ta["video_url"] not in video_urls:
             video_urls.append(str(ta["video_url"]))
 
+    coverage_summary = (
+        session.get_coverage_summary()
+        if session is not None
+        else dict(final_state.get("coverage_summary") or {})
+    )
+    executive_summary, steps_summary, task_results = _build_run_result_summaries(
+        test_plan=test_plan,
+        planner_memory=final_state.get("planner_memory") or {},
+        navigation_results=navigation_results,
+        coverage_summary=coverage_summary,
+        failures_count=failures_count,
+        healed_count=healed_count,
+    )
+
     if payload.stream_id:
         cov_msg = ""
-        if session is not None:
-            cov = session.get_coverage_summary()
-            cov_msg = f" • Coverage {cov['total_tested']}/{cov['total_discovered']} controls"
+        if coverage_summary:
+            cov_msg = f" • Coverage {coverage_summary.get('total_tested', 0)}/{coverage_summary.get('total_discovered', 0)} controls"
         stream_mgr.complete_stream(
             payload.stream_id,
             run_id=run_id,
@@ -319,7 +490,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         status=run_status,
         provider=resolved_provider,
         model_name=actual_model,
-        scenarios_count=len(test_plan.get("scenarios") or []),
+        scenarios_count=len(task_results) or len(test_plan.get("scenarios") or []),
         personas_count=len(personas.get("personas") or []),
         failures_count=failures_count,
         healed_count=healed_count,
@@ -331,11 +502,14 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         video_urls=video_urls,
         triage_report=triage_report,
         healing_report=healing_report,
+        executive_summary=executive_summary,
+        coverage_summary=coverage_summary,
+        steps_summary=steps_summary,
+        task_results=task_results,
         config_snapshot=config_snapshot,
         created_at=datetime.now(timezone.utc),
     )
-    with _STORE_LOCK:
-        _TEST_RUNS[run_id] = run_record
+    get_persistence_service().save_test_run(run_record)
     return run_record
 
 
@@ -430,13 +604,8 @@ def list_test_runs(
     run_status: Optional[TestRunStatus] = Query(None, alias="status"),
 ) -> list[TestRunResponse]:
     """List executed swarm test runs, optionally filtered by project_id or status."""
-    with _STORE_LOCK:
-        items = list(_TEST_RUNS.values())
-    if project_id:
-        items = [r for r in items if r.project_id == project_id]
-    if run_status:
-        items = [r for r in items if r.status == run_status]
-    return sorted(items, key=lambda r: r.created_at, reverse=True)
+    raw_items = get_persistence_service().list_test_runs(project_id=project_id, status=run_status)
+    return [TestRunResponse.model_validate(item) for item in raw_items]
 
 
 @router.post("/start", response_model=TestRunStartResponse, status_code=status.HTTP_202_ACCEPTED, summary="Start AgentSwarm Run Asynchronously")
@@ -503,6 +672,5 @@ def rerun_test_run(run_id: str) -> TestRunResponse:
 def delete_test_run(run_id: str) -> dict[str, Any]:
     """Delete a test run record."""
     _get_or_404(run_id)
-    with _STORE_LOCK:
-        _TEST_RUNS.pop(run_id, None)
+    get_persistence_service().delete_test_run(run_id)
     return {"deleted": True, "test_run_id": run_id}
