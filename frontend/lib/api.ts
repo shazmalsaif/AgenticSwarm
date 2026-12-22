@@ -373,14 +373,18 @@ export function deleteProject(
 /* ---------------- Test Runs, Models & Locator Healing ---------------- */
 
 export function listTestRuns(
-  params?: { project_id?: string; status?: TestRunStatus },
+  params?: { project_id?: string; status?: TestRunStatus; skipCache?: boolean },
   baseUrlOverride?: string | null,
 ): Promise<TestRunResponse[]> {
   const query = buildQuery({
     project_id: params?.project_id,
     status: params?.status,
   });
-  return requestJson<TestRunResponse[]>(`${API_ROUTES.testRuns}${query}`, { method: 'GET' }, baseUrlOverride);
+  return requestJson<TestRunResponse[]>(
+    `${API_ROUTES.testRuns}${query}`,
+    { method: 'GET', skipCache: params?.skipCache },
+    baseUrlOverride,
+  );
 }
 
 export function getTestRun(runId: string, baseUrlOverride?: string | null): Promise<TestRunResponse> {
@@ -497,6 +501,7 @@ export function listFindings(
     category?: FindingCategory;
     status?: FindingStatus;
     needs_healing?: boolean;
+    skipCache?: boolean;
   },
   baseUrlOverride?: string | null,
 ): Promise<FindingResponse[]> {
@@ -508,7 +513,11 @@ export function listFindings(
     status: params?.status,
     needs_healing: params?.needs_healing,
   });
-  return requestJson<FindingResponse[]>(`${API_ROUTES.findings}${query}`, { method: 'GET' }, baseUrlOverride);
+  return requestJson<FindingResponse[]>(
+    `${API_ROUTES.findings}${query}`,
+    { method: 'GET', skipCache: params?.skipCache },
+    baseUrlOverride,
+  );
 }
 
 export function getFinding(findingId: string, baseUrlOverride?: string | null): Promise<FindingResponse> {

@@ -86,6 +86,41 @@ export interface TestRunCreateRequest {
   stream_id?: string | null;
 }
 
+export interface TaskStepSummary {
+  step_number: number;
+  action_type: string;
+  description: string;
+  selector?: string;
+  status: string;
+  duration_ms?: number;
+  current_url?: string;
+  error_message?: string | null;
+}
+
+export interface TaskResultSummary {
+  id: string;
+  title: string;
+  status: string;
+  result_note?: string;
+  steps_passed: number;
+  steps_failed: number;
+  steps: TaskStepSummary[];
+}
+
+export interface StepsSummary {
+  total_steps: number;
+  passed_steps: number;
+  failed_steps: number;
+  skipped_steps?: number;
+}
+
+export interface CoverageSummary {
+  total_tested: number;
+  total_discovered: number;
+  untested_samples?: string[];
+  visited_urls?: string[];
+}
+
 export interface TestRunResponse {
   id: string;
   project_id?: string | null;
@@ -105,6 +140,10 @@ export interface TestRunResponse {
   video_urls: string[];
   triage_report: Record<string, unknown>;
   healing_report?: Record<string, unknown> | null;
+  executive_summary?: string;
+  coverage_summary?: CoverageSummary;
+  steps_summary?: StepsSummary;
+  task_results?: TaskResultSummary[];
   config_snapshot: Record<string, unknown>;
   created_at: string;
 }

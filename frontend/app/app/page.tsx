@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useApp } from '@/components/AppProvider';
 import {
@@ -9,19 +9,22 @@ import {
   listRepositories,
   listTestRuns,
 } from '@/lib/api';
-import { PIPELINE_AGENTS } from '@/lib/demo-data';
 import type {
   FindingResponse,
   RepositoryResponse,
   SandboxRun,
+  TaskResultSummary,
+  TaskStepSummary,
   TestRunResponse,
   TestRunStatus,
 } from '@/lib/types';
 
-function statusBadgeClass(status: TestRunStatus): string {
-  if (status === 'passed') return 'badge-ok';
-  if (status === 'healed') return 'badge-heal';
-  return 'badge-err';
+function statusBadgeClass(status: string): string {
+  const s = status.toLowerCase();
+  if (s === 'passed' || s === 'done') return 'badge-ok';
+  if (s === 'healed') return 'badge-heal';
+  if (s === 'failed' || s === 'blocked') return 'badge-err';
+  return 'badge-warn';
 }
 
 function mapLiveRunToRow(run: TestRunResponse): SandboxRun {
@@ -31,12 +34,67 @@ function mapLiveRunToRow(run: TestRunResponse): SandboxRun {
     status: run.status,
     personas: run.personas_count,
     healed: run.healed_count,
-    provider: run.provider ?? 'deterministic',
+    provider: run.model_name || run.provider || 'deterministic',
   };
 }
 
+function deriveTaskResults(run: TestRunResponse): TaskResultSummary[] {
+  if (Array.isArray(run.task_results) && run.task_results.length > 0) {
+    return run.task_results;
+  }
+  const results: TaskResultSummary[] = [];
+  for (const nav of run.navigation_results ?? []) {
+    const rawSteps = Array.isArray(nav.steps) ? (nav.steps as Record<string, unknown>[]) : [];
+    const steps: TaskStepSummary[] = rawSteps.map((st, idx) => {
+      const act = (st.action ?? {}) as Record<string, unknown>;
+      return {
+        step_number: Number(st.step_number ?? idx + 1),
+        action_type: String(act.action_type ?? 'step'),
+        description: String(act.description ?? act.action_type ?? `Step ${idx + 1}`),
+        selector: String(st.failed_selector ?? act.selector ?? ''),
+        status: String(st.status ?? 'passed').toLowerCase(),
+        duration_ms: typeof st.duration_ms === 'number' ? st.duration_ms : 0,
+        current_url: String(st.current_url ?? ''),
+        error_message: st.error_message ? String(st.error_message) : null,
+      };
+    });
+    const passed = steps.filter((s) => s.status === 'passed').length;
+    const failed = steps.filter((s) => s.status === 'failed').length;
+    const rawStatus = String(nav.overall_status ?? '').toLowerCase();
+    results.push({
+      id: String(nav.scenario_id ?? `T${results.length + 1}`),
+      title: String(nav.scenario_title ?? nav.scenario_id ?? 'Task'),
+      status: failed > 0 || rawStatus === 'failed' ? 'failed' : passed > 0 ? 'passed' : rawStatus || 'pending',
+      result_note: String(nav.completion_reason ?? ''),
+      steps_passed: passed,
+      steps_failed: failed,
+      steps,
+    });
+  }
+  return results;
+}
+
+function deriveStepsTotals(run: TestRunResponse, tasks: TaskResultSummary[]) {
+  if (run.steps_summary && typeof run.steps_summary.total_steps === 'number') {
+    return {
+      total: run.steps_summary.total_steps,
+      passed: run.steps_summary.passed_steps ?? 0,
+      failed: run.steps_summary.failed_steps ?? 0,
+    };
+  }
+  let passed = 0;
+  let failed = 0;
+  let total = 0;
+  for (const t of tasks) {
+    passed += t.steps_passed;
+    failed += t.steps_failed;
+    total += t.steps.length;
+  }
+  return { total, passed, failed };
+}
+
 export default function ConsoleOverviewPage() {
-  const { dataMode, apiUrl, runs, findings, repos, showToast } = useApp();
+  const { dataMode, backendOnline, apiUrl, runs, findings, repos, showToast } = useApp();
 
   const [liveRuns, setLiveRuns] = useState<TestRunResponse[] | null>(null);
   const [liveFindings, setLiveFindings] = useState<FindingResponse[] | null>(null);
@@ -44,85 +102,138 @@ export default function ConsoleOverviewPage() {
   const [loadingLive, setLoadingLive] = useState<boolean>(false);
   const [liveFallback, setLiveFallback] = useState<boolean>(false);
 
-  const [activeAgentKey, setActiveAgentKey] = useState<string>(
-    PIPELINE_AGENTS[0]?.key ?? 'planner',
-  );
+  const [selectedRunId, setSelectedRunId] = useState<string>('');
+  const [taskFilter, setTaskFilter] = useState<'all' | 'passed' | 'failed'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | TestRunStatus>('all');
 
-  useEffect(() => {
-    if (dataMode !== 'live') {
-      setLiveRuns(null);
-      setLiveFindings(null);
-      setLiveRepos(null);
+  const fetchLiveOverview = useCallback(
+    async (notifyOnError = false) => {
+      if (dataMode !== 'live') {
+        setLiveRuns(null);
+        setLiveFindings(null);
+        setLiveRepos(null);
+        setLiveFallback(false);
+        setLoadingLive(false);
+        return;
+      }
+      setLoadingLive(true);
       setLiveFallback(false);
-      setLoadingLive(false);
-      return;
-    }
-
-    let ignore = false;
-    setLoadingLive(true);
-    setLiveFallback(false);
-
-    Promise.all([
-      listTestRuns(undefined, apiUrl),
-      listFindings(undefined, apiUrl),
-      listRepositories(undefined, apiUrl),
-    ])
-      .then(([fetchedRuns, fetchedFindings, fetchedRepos]) => {
-        if (ignore) return;
+      try {
+        const [fetchedRuns, fetchedFindings, fetchedRepos] = await Promise.all([
+          listTestRuns({ skipCache: true }, apiUrl),
+          listFindings({ skipCache: true }, apiUrl),
+          listRepositories(undefined, apiUrl),
+        ]);
         setLiveRuns(fetchedRuns);
         setLiveFindings(fetchedFindings);
         setLiveRepos(fetchedRepos);
         setLiveFallback(false);
-      })
-      .catch((err) => {
-        if (ignore) return;
+        setSelectedRunId((prev) =>
+          prev && fetchedRuns.some((r) => r.id === prev) ? prev : (fetchedRuns[0]?.id ?? ''),
+        );
+      } catch (err) {
         setLiveRuns(null);
         setLiveFindings(null);
         setLiveRepos(null);
         setLiveFallback(true);
-        const msg =
-          err instanceof ApiError
-            ? err.detail
-            : err instanceof Error
-              ? err.message
-              : 'FastAPI unreachable';
-        showToast(`Live API unavailable (${msg}) — showing sandbox data`);
-      })
-      .finally(() => {
-        if (!ignore) setLoadingLive(false);
-      });
+        if (notifyOnError) {
+          const msg =
+            err instanceof ApiError
+              ? err.detail
+              : err instanceof Error
+                ? err.message
+                : 'FastAPI unreachable';
+          showToast(`Live API unavailable (${msg})`);
+        }
+      } finally {
+        setLoadingLive(false);
+      }
+    },
+    [apiUrl, dataMode, showToast],
+  );
 
-    return () => {
-      ignore = true;
-    };
-  }, [apiUrl, dataMode, showToast]);
+  useEffect(() => {
+    void fetchLiveOverview(true);
+  }, [fetchLiveOverview]);
 
+  const isProbingBackend = backendOnline === null && dataMode !== 'live';
   const useLivePayload = dataMode === 'live' && !liveFallback;
 
   const displayRuns = useMemo<SandboxRun[]>(() => {
+    if (isProbingBackend) return [];
     if (useLivePayload) {
       return (liveRuns ?? []).map(mapLiveRunToRow);
     }
     return runs;
-  }, [liveRuns, runs, useLivePayload]);
+  }, [isProbingBackend, liveRuns, runs, useLivePayload]);
+
+  const liveRunById = useMemo(() => {
+    const map = new Map<string, TestRunResponse>();
+    for (const r of liveRuns ?? []) {
+      map.set(r.id, r);
+    }
+    return map;
+  }, [liveRuns]);
+
+  const selectedLiveRun = useMemo<TestRunResponse | null>(() => {
+    if (!useLivePayload || !liveRuns || liveRuns.length === 0) return null;
+    return liveRuns.find((r) => r.id === selectedRunId) ?? liveRuns[0];
+  }, [liveRuns, selectedRunId, useLivePayload]);
+
+  const selectedTasks = useMemo<TaskResultSummary[]>(() => {
+    if (!selectedLiveRun) return [];
+    return deriveTaskResults(selectedLiveRun);
+  }, [selectedLiveRun]);
+
+  const selectedSteps = useMemo(() => {
+    if (!selectedLiveRun) return { total: 0, passed: 0, failed: 0 };
+    return deriveStepsTotals(selectedLiveRun, selectedTasks);
+  }, [selectedLiveRun, selectedTasks]);
+
+  const selectedTasksPassed = useMemo(
+    () => selectedTasks.filter((t) => t.status === 'passed' || t.status === 'done').length,
+    [selectedTasks],
+  );
+  const selectedTasksFailed = useMemo(
+    () => selectedTasks.filter((t) => t.status === 'failed' || t.status === 'blocked').length,
+    [selectedTasks],
+  );
+
+  const filteredTasks = useMemo(() => {
+    if (taskFilter === 'all') return selectedTasks;
+    if (taskFilter === 'passed') {
+      return selectedTasks.filter((t) => t.status === 'passed' || t.status === 'done');
+    }
+    return selectedTasks.filter((t) => t.status === 'failed' || t.status === 'blocked');
+  }, [selectedTasks, taskFilter]);
+
+  const failedFindingsForSelectedRun = useMemo(() => {
+    if (!selectedLiveRun || !liveFindings) return [];
+    return liveFindings.filter((f) => f.test_run_id === selectedLiveRun.id);
+  }, [liveFindings, selectedLiveRun]);
 
   const healedFindingsCount = useMemo(() => {
+    if (isProbingBackend) return 0;
     if (useLivePayload) {
       return (liveFindings ?? []).filter((f) => f.status === 'healed').length;
     }
     return findings.filter((f) => f.status === 'healed').length;
-  }, [findings, liveFindings, useLivePayload]);
+  }, [findings, isProbingBackend, liveFindings, useLivePayload]);
 
   const openFindingsCount = useMemo(() => {
+    if (isProbingBackend) return 0;
     if (useLivePayload) {
       return (liveFindings ?? []).filter((f) => f.status === 'open').length;
     }
     return findings.filter((f) => f.status === 'open').length;
-  }, [findings, liveFindings, useLivePayload]);
+  }, [findings, isProbingBackend, liveFindings, useLivePayload]);
 
-  const repoCount = useLivePayload ? (liveRepos ?? []).length : repos.length;
+  const repoCount = isProbingBackend
+    ? 0
+    : useLivePayload
+      ? (liveRepos ?? []).length
+      : repos.length;
 
   const { totalRuns, passedCount, healedCount, failedCount } = useMemo(() => {
     let passed = 0;
@@ -140,13 +251,6 @@ export default function ConsoleOverviewPage() {
       failedCount: failed,
     };
   }, [displayRuns]);
-
-  const activeAgent = useMemo(
-    () =>
-      PIPELINE_AGENTS.find((agent) => agent.key === activeAgentKey) ??
-      PIPELINE_AGENTS[0],
-    [activeAgentKey],
-  );
 
   const filteredRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -167,6 +271,10 @@ export default function ConsoleOverviewPage() {
     { key: 'failed', count: failedCount, color: 'var(--err)', label: 'Failed' },
   ];
 
+  const covTested = selectedLiveRun?.coverage_summary?.total_tested ?? 0;
+  const covDiscovered = selectedLiveRun?.coverage_summary?.total_discovered ?? 0;
+  const covPct = covDiscovered > 0 ? Math.min(100, Math.round((covTested / covDiscovered) * 100)) : 0;
+
   return (
     <section className="app-section" aria-label="Console overview">
       <div className="kpi-grid">
@@ -175,7 +283,11 @@ export default function ConsoleOverviewPage() {
           <div className="kpi-value num">{totalRuns}</div>
           <div className="kpi-foot">
             <span>
-              {useLivePayload ? 'Live FastAPI store' : 'Active session store'}
+              {isProbingBackend
+                ? 'Connecting to backend…'
+                : useLivePayload
+                  ? 'Live FastAPI store'
+                  : 'Sandbox session'}
             </span>
           </div>
         </div>
@@ -223,13 +335,28 @@ export default function ConsoleOverviewPage() {
                 Computed directly from recorded runs
               </p>
             </div>
-            <span className={`badge ${useLivePayload ? 'badge-ok' : 'badge-brand'}`}>
-              {loadingLive
-                ? 'Syncing…'
-                : useLivePayload
-                  ? 'Live API'
-                  : 'Sandbox state'}
-            </span>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <span className={`badge ${useLivePayload ? 'badge-ok' : 'badge-brand'}`}>
+                {isProbingBackend
+                  ? 'Checking…'
+                  : loadingLive
+                    ? 'Syncing…'
+                    : useLivePayload
+                      ? 'Live API'
+                      : 'Sandbox state'}
+              </span>
+              {useLivePayload ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  onClick={() => void fetchLiveOverview(true)}
+                  disabled={loadingLive}
+                >
+                  Refresh
+                </button>
+              ) : null}
+            </div>
           </div>
 
           <div className="status-stack-bar" aria-label="Run status breakdown bar">
@@ -272,53 +399,304 @@ export default function ConsoleOverviewPage() {
           </div>
         </div>
 
-        <div className="panel">
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'flex-start',
+              gap: '10px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <h2 style={{ fontSize: '16px' }}>Latest Run Test Report</h2>
+              <p
+                className="mono"
+                style={{ fontSize: '12px', color: 'var(--ink-2)', overflowWrap: 'anywhere' }}
+                translate="no"
+              >
+                {selectedLiveRun
+                  ? `${selectedLiveRun.id} · ${selectedLiveRun.target_url}`
+                  : isProbingBackend
+                    ? 'Checking FastAPI backend…'
+                    : 'No live run selected yet'}
+              </p>
+            </div>
+            {selectedLiveRun ? (
+              <span className={`badge ${statusBadgeClass(selectedLiveRun.status)}`}>
+                {selectedLiveRun.status}
+              </span>
+            ) : null}
+          </div>
+
+          {selectedLiveRun ? (
+            <>
+              <div className="info-box" style={{ fontSize: '12.5px' }}>
+                {selectedLiveRun.executive_summary ||
+                  String(selectedLiveRun.test_plan?.summary ?? '') ||
+                  `${selectedSteps.passed}/${selectedSteps.total} steps passed, ${selectedSteps.failed} failed.`}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '14px',
+                  fontSize: '12.5px',
+                  color: 'var(--ink-2)',
+                }}
+              >
+                <span>
+                  Steps:{' '}
+                  <strong className="num" style={{ color: 'var(--ok)' }}>
+                    {selectedSteps.passed} passed
+                  </strong>{' '}
+                  /{' '}
+                  <strong
+                    className="num"
+                    style={{ color: selectedSteps.failed > 0 ? 'var(--err)' : 'var(--ink)' }}
+                  >
+                    {selectedSteps.failed} failed
+                  </strong>
+                </span>
+                <span>
+                  Tasks:{' '}
+                  <strong className="num">{selectedTasksPassed} passed</strong> /{' '}
+                  <strong
+                    className="num"
+                    style={{ color: selectedTasksFailed > 0 ? 'var(--err)' : 'var(--ink)' }}
+                  >
+                    {selectedTasksFailed} failed
+                  </strong>
+                </span>
+                <span>
+                  Model:{' '}
+                  <code translate="no">{selectedLiveRun.model_name || selectedLiveRun.provider}</code>
+                </span>
+              </div>
+
+              {covDiscovered > 0 ? (
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontSize: '12px',
+                      color: 'var(--ink-2)',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    <span>Interactive Element Coverage</span>
+                    <span className="num">
+                      {covTested}/{covDiscovered} ({covPct}%)
+                    </span>
+                  </div>
+                  <div className="status-stack-bar" style={{ marginTop: 0 }}>
+                    <div style={{ width: `${covPct}%`, background: 'var(--ok)' }} />
+                  </div>
+                </div>
+              ) : null}
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                <Link
+                  href={`/app/trace?runId=${encodeURIComponent(selectedLiveRun.id)}&url=${encodeURIComponent(selectedLiveRun.target_url)}`}
+                  className="btn btn-primary"
+                  style={{ height: '30px', fontSize: '12px' }}
+                >
+                  {selectedLiveRun.video_urls?.length ? 'Watch Replay' : 'Inspect Trace'}
+                </Link>
+                <Link
+                  href="/app/findings"
+                  className="btn btn-secondary"
+                  style={{ height: '30px', fontSize: '12px' }}
+                >
+                  View Findings ({selectedLiveRun.failures_count})
+                </Link>
+              </div>
+            </>
+          ) : (
+            <div className="info-box" style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+              {isProbingBackend
+                ? 'Waiting for live backend health check…'
+                : 'Launch a live Swarm Run to see PlannerSupervisor summary, pass/fail task breakdown, coverage, and real defects here.'}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {selectedLiveRun ? (
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div
             style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              marginBottom: '10px',
+              flexWrap: 'wrap',
               gap: '10px',
             }}
           >
             <div>
-              <h2 style={{ fontSize: '16px' }}>LangGraph 5-Agent Swarm</h2>
+              <h2 style={{ fontSize: '16px' }}>Passed &amp; Failed Test Results</h2>
               <p style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
-                Click an agent node to inspect role
+                Per-task and per-step outcomes for <code translate="no">{selectedLiveRun.id}</code>
               </p>
             </div>
-            <Link
-              href="/app/agents"
-              className="btn btn-secondary"
-              style={{ height: '28px', fontSize: '12px' }}
+            <div className="pill-row" role="group" aria-label="Filter task outcomes">
+              {(['all', 'passed', 'failed'] as const).map((mode) => {
+                const count =
+                  mode === 'all'
+                    ? selectedTasks.length
+                    : mode === 'passed'
+                      ? selectedTasksPassed
+                      : selectedTasksFailed;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`choice-pill${taskFilter === mode ? ' active' : ''}`}
+                    aria-pressed={taskFilter === mode}
+                    onClick={() => setTaskFilter(mode)}
+                  >
+                    {mode === 'all' ? 'All' : mode === 'passed' ? 'Passed' : 'Failed'} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {failedFindingsForSelectedRun.length > 0 ? (
+            <div
+              className="info-box"
+              style={{
+                borderColor: 'var(--err)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                fontSize: '12.5px',
+              }}
             >
-              Open Tester
-            </Link>
-          </div>
+              <strong style={{ color: 'var(--err)' }}>
+                {failedFindingsForSelectedRun.length} Finding(s) Caught in This Run
+              </strong>
+              {failedFindingsForSelectedRun.map((f) => (
+                <div key={f.id}>
+                  <span className="badge badge-err" style={{ marginRight: '6px' }}>
+                    {f.category}
+                  </span>
+                  <strong>{f.scenario_title || f.scenario_id || f.id}:</strong>{' '}
+                  <span style={{ color: 'var(--ink-2)' }}>{f.error_message.slice(0, 180)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
-          <div className="pill-row" role="group" aria-label="LangGraph agent nodes">
-            {PIPELINE_AGENTS.map((agent) => {
-              const isActive = agent.key === activeAgent.key;
-              return (
-                <button
-                  key={agent.key}
-                  type="button"
-                  className={`choice-pill${isActive ? ' active' : ''}`}
-                  aria-pressed={isActive}
-                  onClick={() => setActiveAgentKey(agent.key)}
-                >
-                  {agent.title}
-                </button>
-              );
-            })}
-          </div>
+          {filteredTasks.length === 0 ? (
+            <div style={{ fontSize: '13px', color: 'var(--ink-2)', padding: '8px 0' }}>
+              No tasks match the selected filter.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {filteredTasks.map((task) => {
+                const hasError = task.status === 'failed' || task.steps_failed > 0;
+                return (
+                  <details
+                    key={task.id}
+                    open={hasError}
+                    className="info-box"
+                    style={{
+                      borderColor: hasError ? 'var(--err)' : 'var(--border)',
+                    }}
+                  >
+                    <summary
+                      style={{
+                        cursor: 'pointer',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '10px',
+                        flexWrap: 'wrap',
+                        listStyle: 'none',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span className={`badge ${statusBadgeClass(task.status)}`}>
+                          {task.status.toUpperCase()}
+                        </span>
+                        <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
+                          {task.id}
+                        </span>
+                        <strong style={{ color: 'var(--ink)', fontSize: '13.5px' }}>{task.title}</strong>
+                      </div>
+                      <span className="mono num" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                        {task.steps_passed} pass · {task.steps_failed} fail
+                      </span>
+                    </summary>
 
-          <div className="info-box" style={{ marginTop: '12px' }}>
-            <strong>{activeAgent.title}:</strong> {activeAgent.summary}
-          </div>
+                    {task.result_note ? (
+                      <p style={{ marginTop: '8px', fontSize: '12.5px', color: 'var(--ink-2)' }}>
+                        {task.result_note}
+                      </p>
+                    ) : null}
+
+                    {task.steps.length > 0 ? (
+                      <div
+                        style={{
+                          marginTop: '10px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                        }}
+                      >
+                        {task.steps.map((st, sIdx) => {
+                          const stepFailed = st.status === 'failed';
+                          return (
+                            <div
+                              key={`${task.id}-${st.step_number}-${sIdx}`}
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '2px',
+                                padding: '6px 10px',
+                                borderRadius: 'var(--r-sm)',
+                                background: stepFailed ? 'rgba(220, 38, 38, 0.08)' : 'var(--bg)',
+                                border: `1px solid ${stepFailed ? 'rgba(220, 38, 38, 0.35)' : 'var(--border)'}`,
+                                fontSize: '12px',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: '8px',
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <span style={{ color: stepFailed ? 'var(--err)' : 'var(--ink)' }}>
+                                  <strong>{st.status.toUpperCase()}</strong> · Step {st.step_number}: {st.description}
+                                </span>
+                                <span className="mono num" style={{ color: 'var(--ink-3)', fontSize: '11px' }}>
+                                  {typeof st.duration_ms === 'number' ? `${Math.round(st.duration_ms)}ms` : ''}
+                                </span>
+                              </div>
+                              {st.error_message ? (
+                                <span className="mono" style={{ color: 'var(--err)', fontSize: '11.5px', overflowWrap: 'anywhere' }}>
+                                  {st.error_message}
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </details>
+                );
+              })}
+            </div>
+          )}
         </div>
-      </div>
+      ) : null}
 
       <div className="panel">
         <div
@@ -373,9 +751,10 @@ export default function ConsoleOverviewPage() {
                 <th>Run ID</th>
                 <th>Target URL</th>
                 <th>Status</th>
-                <th>Personas</th>
-                <th>Healed</th>
-                <th>Provider</th>
+                <th>Steps (Pass/Fail)</th>
+                <th>Coverage</th>
+                <th>Findings</th>
+                <th>Model</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -383,42 +762,73 @@ export default function ConsoleOverviewPage() {
               {filteredRuns.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
-                    style={{ color: 'var(--ink-2)', textAlign: 'center' }}
+                    colSpan={8}
+                    style={{ color: 'var(--ink-2)', textAlign: 'center', padding: '18px' }}
                   >
-                    No matching runs.
+                    {isProbingBackend
+                      ? 'Checking backend connection…'
+                      : useLivePayload
+                        ? 'No live runs recorded yet — launch a Swarm Run to see real test results.'
+                        : 'No matching runs.'}
                   </td>
                 </tr>
               ) : (
-                filteredRuns.map((run) => (
-                  <tr key={run.id}>
-                    <td className="mono" translate="no">
-                      {run.id}
-                    </td>
-                    <td className="mono" translate="no">
-                      {run.url}
-                    </td>
-                    <td>
-                      <span className={`badge ${statusBadgeClass(run.status)}`}>
-                        {run.status}
-                      </span>
-                    </td>
-                    <td className="num">{run.personas}</td>
-                    <td className="num">{run.healed}</td>
-                    <td className="mono" translate="no">
-                      {run.provider}
-                    </td>
-                    <td>
-                      <Link
-                        href={`/app/trace?runId=${encodeURIComponent(run.id)}&url=${encodeURIComponent(run.url)}`}
-                        className="btn btn-secondary"
-                        style={{ height: '28px', fontSize: '12px' }}
-                      >
-                        Inspect
-                      </Link>
-                    </td>
-                  </tr>
-                ))
+                filteredRuns.map((run) => {
+                  const fullRun = liveRunById.get(run.id);
+                  const rowTasks = fullRun ? deriveTaskResults(fullRun) : [];
+                  const rowSteps = fullRun ? deriveStepsTotals(fullRun, rowTasks) : null;
+                  const rowTested = fullRun?.coverage_summary?.total_tested ?? null;
+                  const rowDisc = fullRun?.coverage_summary?.total_discovered ?? null;
+                  const isSelected = selectedLiveRun?.id === run.id;
+                  return (
+                    <tr
+                      key={run.id}
+                      onClick={() => {
+                        if (fullRun) setSelectedRunId(run.id);
+                      }}
+                      style={{
+                        cursor: fullRun ? 'pointer' : 'default',
+                        background: isSelected ? 'var(--bg-soft, rgba(15, 118, 110, 0.06))' : undefined,
+                      }}
+                    >
+                      <td className="mono" translate="no">
+                        {run.id}
+                      </td>
+                      <td className="mono" translate="no">
+                        {run.url}
+                      </td>
+                      <td>
+                        <span className={`badge ${statusBadgeClass(run.status)}`}>
+                          {run.status}
+                        </span>
+                      </td>
+                      <td className="num">
+                        {rowSteps ? `${rowSteps.passed} / ${rowSteps.failed}` : '—'}
+                      </td>
+                      <td className="num">
+                        {rowTested !== null && rowDisc !== null && rowDisc > 0
+                          ? `${rowTested}/${rowDisc}`
+                          : '—'}
+                      </td>
+                      <td className="num">
+                        {fullRun ? `${fullRun.failures_count} (${fullRun.healed_count} healed)` : `${run.healed} healed`}
+                      </td>
+                      <td className="mono" translate="no">
+                        {run.provider}
+                      </td>
+                      <td>
+                        <Link
+                          href={`/app/trace?runId=${encodeURIComponent(run.id)}&url=${encodeURIComponent(run.url)}`}
+                          className="btn btn-secondary"
+                          style={{ height: '28px', fontSize: '12px' }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          Inspect
+                        </Link>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
