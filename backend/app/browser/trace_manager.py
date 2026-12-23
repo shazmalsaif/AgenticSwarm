@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,9 +51,30 @@ class TraceArtifact(BaseModel):
 class TraceManager:
     """Thread-safe Playwright and simulated step trace recorder for AgentSwarm."""
 
-    def __init__(self, artifacts_dir: Optional[Path | str] = None) -> None:
+    def __init__(
+        self,
+        artifacts_dir: Optional[Path | str] = None,
+        max_completed_traces: Optional[int] = None,
+        max_video_files: Optional[int] = None,
+    ) -> None:
         self._lock = Lock()
         self._traces: dict[str, TraceArtifact] = {}
+        self._max_completed_traces = max(
+            1,
+            int(
+                max_completed_traces
+                if max_completed_traces is not None
+                else os.getenv("MAX_TRACES_IN_RAM", "30")
+            ),
+        )
+        self._max_video_files = max(
+            1,
+            int(
+                max_video_files
+                if max_video_files is not None
+                else os.getenv("MAX_VIDEO_FILES", "15")
+            ),
+        )
         self.artifacts_dir: Path = (
             Path(artifacts_dir)
             if artifacts_dir is not None
@@ -149,6 +171,7 @@ class TraceManager:
                 logger.warning("[TraceManager] Unable to stop Playwright context tracing cleanly: %s", exc)
                 zip_path = None
 
+        result: Optional[TraceArtifact] = None
         with self._lock:
             artifact = self._traces.get(trace_id)
             if artifact is None:
@@ -159,7 +182,38 @@ class TraceManager:
                 artifact.trace_zip_path = zip_path
             if video_url:
                 artifact.video_url = video_url
-            return artifact.model_copy(deep=True)
+            result = artifact.model_copy(deep=True)
+            self._evict_old_traces_locked()
+        if video_url:
+            self._prune_old_videos()
+        return result
+
+    def _evict_old_traces_locked(self) -> None:
+        completed = [
+            (tid, art)
+            for tid, art in self._traces.items()
+            if art.overall_status != "running"
+        ]
+        if len(completed) <= self._max_completed_traces:
+            return
+        completed.sort(key=lambda pair: pair[1].completed_at or pair[1].started_at)
+        for tid, _ in completed[: len(completed) - self._max_completed_traces]:
+            self._traces.pop(tid, None)
+
+    def _prune_old_videos(self) -> None:
+        videos_dir = self.artifacts_dir / "videos"
+        if not videos_dir.is_dir():
+            return
+        try:
+            files = sorted(
+                (p for p in videos_dir.glob("*.webm") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+            )
+            excess = len(files) - self._max_video_files
+            for path in files[: max(0, excess)]:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("[TraceManager] Failed to prune old video files: %s", exc)
 
     def get_trace(self, trace_id: str) -> Optional[TraceArtifact]:
         """Retrieve a trace artifact by trace_id."""
@@ -198,9 +252,33 @@ def get_trace_manager() -> TraceManager:
 class LiveStreamManager:
     """Thread-safe real-time screenshot frame & agent stage stream broker for SSE and polling."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_completed_streams: Optional[int] = None) -> None:
         self._lock = Lock()
         self._streams: dict[str, dict[str, Any]] = {}
+        self._max_completed_streams = max(
+            1,
+            int(
+                max_completed_streams
+                if max_completed_streams is not None
+                else os.getenv("MAX_STREAMS_IN_RAM", "12")
+            ),
+        )
+
+    def _evict_old_streams_locked(self) -> None:
+        completed = [
+            (sid, st)
+            for sid, st in self._streams.items()
+            if st.get("status") not in ("running", "pending")
+        ]
+        if len(completed) <= self._max_completed_streams:
+            return
+        completed.sort(
+            key=lambda pair: str(
+                pair[1].get("updated_at") or pair[1].get("started_at") or ""
+            )
+        )
+        for sid, _ in completed[: len(completed) - self._max_completed_streams]:
+            self._streams.pop(sid, None)
 
     def init_stream(
         self,
@@ -401,6 +479,7 @@ class LiveStreamManager:
                     },
                 }
             )
+            self._evict_old_streams_locked()
 
     def get_state(self, stream_id: str) -> Optional[dict[str, Any]]:
         with self._lock:

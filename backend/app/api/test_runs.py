@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -27,6 +29,9 @@ from .projects import _PROJECTS
 
 router = APIRouter(prefix="/api/test-runs", tags=["Test Runs"])
 logger = logging.getLogger(__name__)
+
+MAX_CONCURRENT_RUNS = max(1, int(os.getenv("MAX_CONCURRENT_RUNS", "3")))
+_SWARM_RUN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
 
 TestRunStatus = Literal["passed", "healed", "failed"]
 
@@ -315,6 +320,32 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
             run_id=run_id,
         )
 
+    acquired = _SWARM_RUN_SEMAPHORE.acquire(blocking=False)
+    if not acquired:
+        if payload.stream_id:
+            stream_mgr.update_stage(
+                payload.stream_id,
+                "planner",
+                f"Queued: waiting for an available browser slot (max {MAX_CONCURRENT_RUNS} concurrent)...",
+                stage_index=0,
+            )
+            stream_mgr.push_log(
+                payload.stream_id,
+                "System",
+                f"All {MAX_CONCURRENT_RUNS} browser slots are busy — queued and waiting cleanly.",
+                status="info",
+            )
+        while not acquired:
+            if payload.stream_id and stream_mgr.is_stop_requested(payload.stream_id):
+                stream_mgr.complete_stream(
+                    payload.stream_id,
+                    run_id=run_id,
+                    status="failed",
+                    message="Run cancelled while waiting in queue.",
+                )
+                raise RuntimeError("Run cancelled while waiting for browser slot")
+            acquired = _SWARM_RUN_SEMAPHORE.acquire(timeout=0.5)
+
     dom_snapshot = payload.dom_snapshot
     dom_summary = payload.dom_summary
     preflight_failures: list[dict[str, Any]] = []
@@ -324,25 +355,25 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         and "staging.store.nexus" not in resolved_url
     )
 
-    swarm = build_swarm_graph(provider=resolved_provider, model_name=resolved_model)
-    initial_state: dict[str, Any] = {
-        "target_url": resolved_url,
-        "repo_id": payload.repo_id,
-        "objectives": list(payload.objectives),
-        "persona_count": payload.persona_count,
-        "max_turns": payload.max_turns,
-        "max_duration_seconds": payload.max_duration_seconds,
-        "use_live_browser": payload.use_live_browser,
-        "record_traces": payload.record_traces,
-        "max_heal_retries_per_goal": 1,
-        "run_id": run_id,
-        "stream_id": payload.stream_id,
-    }
-    if payload.raw_failures:
-        initial_state["raw_failures"] = [dict(f) for f in payload.raw_failures]
-
     session: Optional[BrowserSession] = None
     try:
+        swarm = build_swarm_graph(provider=resolved_provider, model_name=resolved_model)
+        initial_state: dict[str, Any] = {
+            "target_url": resolved_url,
+            "repo_id": payload.repo_id,
+            "objectives": list(payload.objectives),
+            "persona_count": payload.persona_count,
+            "max_turns": payload.max_turns,
+            "max_duration_seconds": payload.max_duration_seconds,
+            "use_live_browser": payload.use_live_browser,
+            "record_traces": payload.record_traces,
+            "max_heal_retries_per_goal": 1,
+            "run_id": run_id,
+            "stream_id": payload.stream_id,
+        }
+        if payload.raw_failures:
+            initial_state["raw_failures"] = [dict(f) for f in payload.raw_failures]
+
         if use_shared_session:
             session = BrowserSession(
                 target_url=resolved_url,
@@ -398,6 +429,8 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
     finally:
         if session is not None:
             session.close()
+        if acquired:
+            _SWARM_RUN_SEMAPHORE.release()
 
     test_plan = final_state.get("test_plan") or {}
     personas = final_state.get("personas") or {}
@@ -560,7 +593,7 @@ async def stream_test_run(stream_id: str):
         stream_mgr = get_stream_manager()
         cursor = 0
         idle_ticks = 0
-        while idle_ticks < 720:  # up to ~180s at 0.25s poll
+        while idle_ticks < 2400:  # up to ~600s idle at 0.25s poll
             events, st_status = stream_mgr.get_events_since(stream_id, cursor)
             if events:
                 idle_ticks = 0
@@ -575,6 +608,8 @@ async def stream_test_run(stream_id: str):
                 if st_status in ("completed", "failed"):
                     return
                 idle_ticks += 1
+                if idle_ticks % 60 == 0:
+                    yield ": keep-alive\n\n"
             await asyncio.sleep(0.25)
 
     return StreamingResponse(

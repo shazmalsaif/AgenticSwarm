@@ -1937,6 +1937,103 @@ def test_run_result_summaries_and_persistence_roundtrip() -> None:
     assert svc.get_test_run("run-persist-1") is None
 
 
+def test_stream_manager_evicts_completed_but_keeps_running():
+    from backend.app.browser.trace_manager import LiveStreamManager
+
+    mgr = LiveStreamManager(max_completed_streams=2)
+    mgr.init_stream("s-running", target_url="https://example.com/live")
+    for idx in range(4):
+        sid = f"s-done-{idx}"
+        mgr.init_stream(sid, target_url=f"https://example.com/{idx}")
+        mgr.complete_stream(sid, run_id=f"run-{idx}", status="completed")
+
+    assert mgr.get_state("s-running") is not None
+    assert mgr.get_state("s-done-0") is None
+    assert mgr.get_state("s-done-1") is None
+    assert mgr.get_state("s-done-2") is not None
+    assert mgr.get_state("s-done-3") is not None
+
+
+def test_trace_manager_evicts_traces_and_prunes_videos():
+    import os
+    import tempfile
+    from pathlib import Path
+    from backend.app.browser.trace_manager import TraceManager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        videos_dir = base / "videos"
+        videos_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(4):
+            vf = videos_dir / f"run_{i}.webm"
+            vf.write_bytes(b"webm")
+            ts = 1700000000 + i * 10
+            os.utime(vf, (ts, ts))
+
+        mgr = TraceManager(artifacts_dir=base, max_completed_traces=2, max_video_files=2)
+        running = mgr.start_trace("T0", "Running", "https://example.com", run_id="r0")
+        done_ids = []
+        for i in range(1, 5):
+            art = mgr.start_trace(f"T{i}", f"Task {i}", "https://example.com", run_id=f"r{i}")
+            mgr.stop_trace(
+                art.trace_id,
+                overall_status="passed",
+                video_url=f"/api/test-runs/videos/run_{i}.webm",
+            )
+            done_ids.append(art.trace_id)
+
+        assert mgr.get_trace(running.trace_id) is not None
+        assert mgr.get_trace(done_ids[0]) is None
+        assert mgr.get_trace(done_ids[1]) is None
+        assert mgr.get_trace(done_ids[2]) is not None
+        assert mgr.get_trace(done_ids[3]) is not None
+        remaining_videos = sorted(p.name for p in videos_dir.glob("*.webm"))
+        assert remaining_videos == ["run_2.webm", "run_3.webm"]
+
+
+def test_queued_swarm_run_cancel_does_not_leak_semaphore():
+    import threading
+    from backend.app.api import test_runs as tr
+    from backend.app.browser.trace_manager import get_stream_manager
+
+    orig_sem = tr._SWARM_RUN_SEMAPHORE
+    orig_max = tr.MAX_CONCURRENT_RUNS
+    test_sem = threading.BoundedSemaphore(1)
+    tr._SWARM_RUN_SEMAPHORE = test_sem
+    tr.MAX_CONCURRENT_RUNS = 1
+    assert test_sem.acquire(blocking=False) is True
+
+    stream_id = "stream_queue_cancel_test"
+    mgr = get_stream_manager()
+    mgr.init_stream(stream_id, target_url="https://example.com")
+    mgr.request_stop(stream_id)
+
+    try:
+        payload = tr.TestRunCreateRequest(
+            target_url="https://example.com",
+            use_live_browser=False,
+            stream_id=stream_id,
+        )
+        try:
+            tr._execute_swarm_run(payload)
+            raise AssertionError("Expected RuntimeError when queued run is cancelled")
+        except RuntimeError as exc:
+            assert "cancelled while waiting" in str(exc).lower()
+
+        st = mgr.get_state(stream_id)
+        assert st is not None
+        assert st["status"] == "failed"
+        assert any("busy" in str(l.get("message", "")).lower() for l in st["logs"])
+
+        # Releasing the holder slot should restore the single slot cleanly (no leak or over-release)
+        test_sem.release()
+        assert test_sem.acquire(blocking=False) is True
+        test_sem.release()
+    finally:
+        tr._SWARM_RUN_SEMAPHORE = orig_sem
+        tr.MAX_CONCURRENT_RUNS = orig_max
+
+
 if __name__ == "__main__":
     test_closed_loop_healing_and_persona_assignment()
     test_real_bug_skips_healing_and_retry()
@@ -1972,4 +2069,7 @@ if __name__ == "__main__":
     test_post_action_runtime_error_inside_modal_triages_as_console_exception()
     test_is_visible_js_checks_ancestors_and_aria_hidden()
     test_run_result_summaries_and_persistence_roundtrip()
-    print("OK: 34/34 supervisor swarm tests passed")
+    test_stream_manager_evicts_completed_but_keeps_running()
+    test_trace_manager_evicts_traces_and_prunes_videos()
+    test_queued_swarm_run_cancel_does_not_leak_semaphore()
+    print("OK: 37/37 supervisor swarm tests passed")
