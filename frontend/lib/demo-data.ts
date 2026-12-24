@@ -1,10 +1,6 @@
 import type {
   ChunkType,
   FindingCategory,
-  ModelOption,
-  SandboxFinding,
-  SandboxRepo,
-  SandboxRun,
 } from './types';
 
 export interface HeroScenario {
@@ -171,11 +167,11 @@ export const PIPELINE_AGENTS: PipelineAgentContract[] = [
     key: 'triage',
     stepNumber: 4,
     title: 'TriageAgent',
-    subtitle: 'Hybrid Code RAG root-cause split',
+    subtitle: 'Hybrid + Graph Code RAG root-cause split',
     module: 'backend/app/agent/triage_agent.py',
     summary:
-      'Correlates runtime failure evidence with Hybrid Code-Aware RAG chunks to distinguish real backend/overlay bugs from drifted selectors.',
-    input: 'FailureEvidence, pgvector + lexical CodeRetriever chunks',
+      'Correlates runtime failure evidence with Hybrid + Graph Code RAG chunks (pgvector, lexical boost, and CodeGraph traversal) to distinguish real backend/overlay bugs from drifted selectors.',
+    input: 'FailureEvidence, pgvector + lexical + CodeGraph chunks',
     output: 'FindingCategory classification, root_cause_summary, needs_healing',
     schema:
       '{\n  "agent": "TriageAgent",\n  "category": "SELECTOR_DRIFT",\n  "needs_healing": true,\n  "matched_file": "src/components/CartFooter.tsx:42"\n}',
@@ -287,46 +283,46 @@ export const TRACE_PREVIEW: string[] = [
 
 export const CODE_SNIPPETS: Record<'launch' | 'repo' | 'rag' | 'heal', string> = {
   launch: [
-    'curl -X POST https://agenticswarm.onrender.com/api/test-runs \\',
+    'curl -X POST https://api.shazamalsaif.dev/api/test-runs/start \\',
     '  -H "Content-Type: application/json" \\',
     "  -d '{",
-    '    "project_id": "proj-staging-demo",',
-    '    "target_url": "https://staging.acme.dev/checkout",',
+    '    "target_url": "https://your-app.com/checkout",',
     '    "persona_count": 3,',
-    '    "provider": "google_genai",',
+    '    "provider": "bedrock",',
     '    "use_live_browser": true,',
     '    "record_traces": true',
     "  }'",
   ].join('\n'),
   repo: [
-    'curl -X POST https://agenticswarm.onrender.com/api/repositories \\',
+    'curl -X POST https://api.shazamalsaif.dev/api/repositories \\',
     '  -H "Content-Type: application/json" \\',
     "  -d '{",
-    '    "project_id": "proj-staging-demo",',
-    '    "repo_url": "https://github.com/acme/storefront",',
+    '    "repo_url": "https://github.com/org/storefront",',
     '    "branch": "main",',
     '    "framework": "playwright",',
     '    "auto_pr_enabled": false',
     "  }'",
   ].join('\n'),
   rag: [
-    'curl -X POST https://agenticswarm.onrender.com/api/repositories/repo_acme/retrieve \\',
+    'curl -X POST https://api.shazamalsaif.dev/api/repositories/{repo_id}/retrieve \\',
     '  -H "Content-Type: application/json" \\',
     "  -d '{",
     '    "query": "Checkout footer CTA",',
     '    "failed_selector": "#checkout-btn",',
-    '    "chunk_types": ["ui_component", "test_spec"],',
+    '    "chunk_types": ["ui_component", "test_spec", "api_route"],',
+    '    "use_graph_expansion": true,',
+    '    "max_graph_hops": 3,',
     '    "top_k": 6',
     "  }'",
   ].join('\n'),
   heal: [
-    'curl -X POST https://agenticswarm.onrender.com/api/test-runs/heal-locator \\',
+    'curl -X POST https://api.shazamalsaif.dev/api/test-runs/heal-locator \\',
     '  -H "Content-Type: application/json" \\',
     "  -d '{",
     '    "failed_selector": "#checkout-btn",',
     '    "element_role": "button",',
     '    "accessible_name": "Checkout",',
-    '    "target_url": "https://staging.acme.dev/checkout"',
+    '    "target_url": "https://your-app.com/checkout"',
     "  }'",
   ].join('\n'),
 };
@@ -348,239 +344,12 @@ export const API_ROUTES = {
   repositories: '/api/repositories',
   repositoryIndex: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/index`,
   repositoryRetrieve: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/retrieve`,
+  repositoryDiagnose: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/diagnose`,
   repositoryPrPreview: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/pr-preview`,
   repositoryPullRequests: (repoId: string) => `/api/repositories/${encodeURIComponent(repoId)}/pull-requests`,
+  storageUsage: '/api/storage/usage',
+  storageMedia: '/api/storage/media',
+  storageHistory: '/api/storage/history',
+  testRunMedia: (runId: string) => `/api/test-runs/${encodeURIComponent(runId)}/media`,
+  findingMedia: (findingId: string) => `/api/findings/${encodeURIComponent(findingId)}/media`,
 } as const;
-
-export interface TraceStepItem {
-  agent: string;
-  action: string;
-  url: string;
-  http: string;
-  cursor: [number, number];
-  locator: string;
-  net: string;
-  dom: string;
-  rag: string;
-}
-
-export const TRACE_STEPS: TraceStepItem[] = [
-  {
-    agent: 'PlannerAgent',
-    action: 'Map routes & forms',
-    url: 'https://staging.acme.dev/checkout',
-    http: 'HTTP 200',
-    cursor: [170, 88],
-    locator: 'page.goto("/checkout")',
-    net: 'GET /checkout -> 200 OK',
-    dom: '<main id="checkout-root">\n  <button>Checkout</button>\n</main>',
-    rag: 'Matched e2e/checkout.spec.ts:15',
-  },
-  {
-    agent: 'PersonaAgent',
-    action: 'Hydrate guest buyer',
-    url: 'https://staging.acme.dev/checkout',
-    http: 'HTTP 200',
-    cursor: [210, 124],
-    locator: 'persona: guest_shopper',
-    net: 'POST /api/session/guest -> 201 Created',
-    dom: '<input name="postal_code" value="78701" />',
-    rag: 'Matched src/components/CartFooter.tsx:36',
-  },
-  {
-    agent: 'NavigatorAgent',
-    action: 'Probe legacy #checkout-btn',
-    url: 'https://staging.acme.dev/checkout',
-    http: 'HTTP 200',
-    cursor: [310, 146],
-    locator: 'Selector missing: #checkout-btn',
-    net: 'Console WARN: #checkout-btn missing',
-    dom: '<!-- candidate button text="Checkout" -->',
-    rag: 'Mismatch vs CartFooter.tsx:42',
-  },
-  {
-    agent: 'TriageAgent',
-    action: 'Hybrid Code RAG split',
-    url: 'https://staging.acme.dev/checkout',
-    http: 'HTTP 200',
-    cursor: [310, 146],
-    locator: 'Category: SELECTOR_DRIFT',
-    net: 'POST /api/repositories/repo_acme/retrieve -> 200 OK',
-    dom: '<button type="submit">Checkout</button>',
-    rag: 'Top chunk: src/components/CartFooter.tsx:42',
-  },
-  {
-    agent: 'HealingAgent',
-    action: 'Verify ARIA role locator',
-    url: 'https://staging.acme.dev/order-confirmed',
-    http: 'HTTP 201',
-    cursor: [315, 152],
-    locator: 'getByRole("button", { name: "Checkout" })',
-    net: 'POST /api/orders -> 201 Created',
-    dom: '<h1>Order Confirmed</h1>',
-    rag: 'Patched locator verified on live DOM.',
-  },
-];
-
-export const DEFAULT_MODELS: ModelOption[] = [
-  {
-    id: 'bedrock:global.amazon.nova-2-lite-v1:0',
-    provider: 'bedrock',
-    model_name: 'global.amazon.nova-2-lite-v1:0',
-    label: 'Amazon Nova 2 Lite • AWS Bedrock Global (Recommended)',
-    configured: true,
-  },
-  {
-    id: 'google_genai:gemini-helium',
-    provider: 'google_genai',
-    model_name: 'gemini-helium',
-    label: 'Gemini Helium • Google AI Studio Free (Recommended)',
-    configured: true,
-  },
-  {
-    id: 'openrouter:openrouter/free',
-    provider: 'openrouter',
-    model_name: 'openrouter/free',
-    label: 'OpenRouter Free • Auto Free Router',
-    configured: true,
-  },
-  {
-    id: 'openai:gpt-4o-mini',
-    provider: 'openai',
-    model_name: 'gpt-4o-mini',
-    label: 'OpenAI • GPT-4o Mini',
-    configured: true,
-  },
-  {
-    id: 'deterministic:rule-engine',
-    provider: 'deterministic',
-    model_name: 'rule-engine',
-    label: 'Deterministic Rule Engine (Offline)',
-    configured: true,
-  },
-];
-
-export const INITIAL_SANDBOX_RUNS: SandboxRun[] = [
-  {
-    id: 'run_84f2',
-    url: 'https://staging.acme.dev/checkout',
-    status: 'healed',
-    personas: 3,
-    healed: 1,
-    provider: 'google_genai',
-  },
-  {
-    id: 'run_84e9',
-    url: 'https://staging.acme.dev/orders',
-    status: 'failed',
-    personas: 4,
-    healed: 0,
-    provider: 'openai',
-  },
-  {
-    id: 'run_84d1',
-    url: 'https://staging.acme.dev/pricing',
-    status: 'passed',
-    personas: 2,
-    healed: 0,
-    provider: 'google_genai',
-  },
-  {
-    id: 'run_84c4',
-    url: 'https://staging.acme.dev/auth/login',
-    status: 'healed',
-    personas: 3,
-    healed: 1,
-    provider: 'deterministic',
-  },
-];
-
-export const INITIAL_SANDBOX_FINDINGS: SandboxFinding[] = [
-  {
-    id: 'find-drift-1',
-    title: 'Checkout CTA selector drifted after CartFooter update',
-    category: 'SELECTOR_DRIFT',
-    severity: 'high',
-    status: 'healed',
-    nextAgent: 'HealingAgent',
-    file: 'src/components/CartFooter.tsx:42',
-    verdict:
-      'Legacy selector #checkout-btn is missing after design refactor. Semantic button "Checkout" exists and completes the checkout request.',
-    beforeLabel: '#checkout-btn missing',
-    afterLabel: 'Checkout (ARIA button)',
-    delLine: '- await page.locator("#checkout-btn").click();',
-    addLine: '+ await page.getByRole("button", { name: "Checkout" }).click();',
-  },
-  {
-    id: 'find-bug-2',
-    title: 'POST /api/orders returns HTTP 500 on zero-tax SKU',
-    category: 'BACKEND_API_ERROR',
-    severity: 'critical',
-    status: 'open',
-    nextAgent: 'None (Defect)',
-    file: 'backend/orders.py:88',
-    verdict:
-      'Backend raised KeyError inside compute_tax when discount code skips line subtotal. Locator healing intentionally suppressed.',
-    beforeLabel: 'POST /api/orders -> 500',
-    afterLabel: 'Guard None discount branch',
-    delLine: '- total = subtotal * tax_table[region]',
-    addLine: '+ total = subtotal * tax_table.get(region, 0.0)',
-  },
-  {
-    id: 'find-overlay-3',
-    title: 'Cookie consent banner intercepts Express Checkout click',
-    category: 'OVERLAY_BLOCKING',
-    severity: 'medium',
-    status: 'open',
-    nextAgent: 'NavigatorAgent',
-    file: 'src/components/CookieBanner.tsx:18',
-    verdict:
-      'Fixed bottom consent drawer overlays footer CTA on narrow mobile viewports. Overlay dismissal resolves interaction.',
-    beforeLabel: 'Click intercepted by #cmp-banner',
-    afterLabel: 'Dismiss overlay before CTA',
-    delLine: '- await page.getByRole("button", { name: "Checkout" }).click();',
-    addLine: '+ await page.locator("[data-cmp-accept]").click();',
-  },
-  {
-    id: 'find-console-4',
-    title: 'Unhandled TypeError in AuthCallback hydration hook',
-    category: 'CONSOLE_EXCEPTION',
-    severity: 'medium',
-    status: 'acknowledged',
-    nextAgent: 'Engineering Triage',
-    file: 'src/app/auth/callback.tsx:31',
-    verdict:
-      'Client console threw TypeError when expired query state redirected before session hydration completed.',
-    beforeLabel: 'TypeError: user.email undefined',
-    afterLabel: 'Optional chaining guard',
-    delLine: '- const domain = user.email.split("@")[1];',
-    addLine: '+ const domain = user?.email?.split("@")[1] ?? "";',
-  },
-];
-
-export const INITIAL_SANDBOX_REPOS: SandboxRepo[] = [
-  {
-    id: 'repo_acme',
-    repo_url: 'https://github.com/acme/storefront',
-    branch: 'main',
-    framework: 'playwright',
-    auto_pr_enabled: false,
-    total_chunks: 218,
-    detected_selectors_count: 94,
-  },
-  {
-    id: 'repo_api',
-    repo_url: 'https://github.com/acme/orders-api',
-    branch: 'main',
-    framework: 'playwright',
-    auto_pr_enabled: false,
-    total_chunks: 142,
-    detected_selectors_count: 37,
-  },
-];
-
-export const INITIAL_OBJECTIVES: string[] = [
-  'Verify guest checkout completion',
-  'Detect payment 5xx regressions',
-  'Validate mobile cookie dismissal',
-];

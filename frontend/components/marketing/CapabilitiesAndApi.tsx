@@ -292,7 +292,7 @@ export function CapabilitiesAndApi() {
 }
 
 export function MarketingFooter() {
-  const { dataMode, apiUrl } = useApp();
+  const { backendOnline, apiUrl } = useApp();
 
   return (
     <footer className="site-footer">
@@ -377,11 +377,11 @@ export function MarketingFooter() {
         <div className="footer-bottom">
           <span>© 2026 AgentSwarm. Code-grounded autonomous browser QA.</span>
           <span
-            className={dataMode === 'live' ? 'badge badge-heal' : 'badge badge-ok'}
+            className={backendOnline ? 'badge badge-heal' : 'badge badge-ok'}
             id="footer-backend-badge"
           >
             <span className="badge-dot" aria-hidden="true" />
-            {dataMode === 'live' ? `Live FastAPI · ${apiUrl}` : 'Demo Sandbox · FastAPI Ready'}
+            {backendOnline ? `Live FastAPI · ${apiUrl}` : `FastAPI · ${apiUrl}`}
           </span>
         </div>
       </div>

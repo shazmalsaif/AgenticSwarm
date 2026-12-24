@@ -1,6 +1,5 @@
 export type ThemeMode = 'light' | 'dark';
 export type MotionMode = 'running' | 'paused';
-export type DataMode = 'live' | 'sandbox';
 
 export interface UserLogin {
   email: string;
@@ -140,6 +139,7 @@ export interface TestRunResponse {
   video_urls: string[];
   triage_report: Record<string, unknown>;
   healing_report?: Record<string, unknown> | null;
+  has_media?: boolean;
   executive_summary?: string;
   coverage_summary?: CoverageSummary;
   steps_summary?: StepsSummary;
@@ -244,6 +244,7 @@ export interface FindingResponse {
   network_failures: string[];
   dom_excerpt?: string | null;
   screenshot_b64?: string | null;
+  has_screenshot?: boolean;
   blocking_overlay?: string | null;
   action_description?: string | null;
   healing_patch?: Record<string, unknown> | null;
@@ -275,6 +276,8 @@ export interface RepositoryIndexSummary {
   indexed_files: string[];
   detected_selectors: string[];
   detected_selectors_count: number;
+  graph_nodes_count?: number;
+  graph_edges_count?: number;
   storage_backend: string;
   index_notes: string;
 }
@@ -332,6 +335,9 @@ export interface RetrievedCodeChunk {
   score: number;
   vector_score: number;
   lexical_score: number;
+  graph_score?: number;
+  graph_hops?: number | null;
+  graph_path?: string[];
   matched_terms: string[];
   selectors: string[];
   symbols: string[];
@@ -346,6 +352,34 @@ export interface CodeRetrieveRequest {
   error_message?: string | null;
   chunk_types?: ChunkType[] | null;
   top_k?: number;
+  use_graph_expansion?: boolean;
+  max_graph_hops?: number;
+}
+
+export interface RepositoryDiagnoseRequest {
+  failure_id?: string | null;
+  failed_selector?: string | null;
+  target_url?: string | null;
+  action_description?: string | null;
+  error_message?: string;
+  http_status?: number | null;
+  top_k?: number;
+}
+
+export interface CodeAwareDiagnosis {
+  failure_id: string;
+  repo_id: string;
+  target_test_file?: string | null;
+  test_file_path?: string | null;
+  test_line_number?: number | null;
+  suspected_source_file?: string | null;
+  inferred_aria_role?: string | null;
+  inferred_accessible_name?: string | null;
+  code_root_cause: string;
+  recommended_fix: string;
+  graph_hops_used?: number;
+  graph_trace?: string[];
+  retrieved_chunks: RetrievedCodeChunk[];
 }
 
 export interface PullRequestPreviewRequest {
@@ -402,39 +436,17 @@ export interface StreamStateResponse {
   video_urls: string[];
 }
 
-/* Sandbox UI types matching ui-redesign/saas.html */
-export interface SandboxRun {
-  id: string;
-  url: string;
-  status: TestRunStatus;
-  personas: number;
-  healed: number;
-  provider: string;
-}
-
-export interface SandboxFinding {
-  id: string;
-  title: string;
-  category: FindingCategory;
-  severity: FindingSeverity;
-  status: FindingStatus;
-  nextAgent: string;
-  file: string;
-  verdict: string;
-  beforeLabel: string;
-  afterLabel: string;
-  delLine: string;
-  addLine: string;
-}
-
-export interface SandboxRepo {
-  id: string;
-  repo_url: string;
-  branch: string;
-  framework: TestFramework;
-  auto_pr_enabled: boolean;
-  total_chunks: number;
-  detected_selectors_count: number;
+export interface StorageUsageResponse {
+  runs_count: number;
+  findings_count: number;
+  repositories_count: number;
+  screenshots_count: number;
+  videos_count: number;
+  estimated_media_bytes: number;
+  estimated_total_bytes: number;
+  media_ttl_hours: number;
+  ram_cached_runs: number;
+  ram_cached_findings: number;
 }
 
 export interface ToastItem {

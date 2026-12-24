@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/components/AppProvider';
 import {
@@ -9,35 +9,11 @@ import {
   listRepositories,
   startTestRun,
 } from '@/lib/api';
-import { DEFAULT_MODELS } from '@/lib/demo-data';
 import type {
   ModelOption,
   RepositoryResponse,
   TestRunCreateRequest,
 } from '@/lib/types';
-
-interface RepoChoice {
-  id: string;
-  label: string;
-}
-
-const PRESETS: Record<
-  'checkout' | 'auth' | 'docs',
-  { url: string; objectives: string[] }
-> = {
-  checkout: {
-    url: 'https://staging.acme.dev/checkout',
-    objectives: ['Complete checkout flow', 'Verify tax computation'],
-  },
-  auth: {
-    url: 'https://staging.acme.dev/auth/login',
-    objectives: ['Verify email + JWT login', 'Check expired session redirect'],
-  },
-  docs: {
-    url: 'https://staging.acme.dev/docs',
-    objectives: ['Verify search keyboard shortcuts', 'Check documentation links'],
-  },
-};
 
 function parseModelSelection(selection: string): {
   provider: string;
@@ -45,7 +21,7 @@ function parseModelSelection(selection: string): {
 } {
   const idx = selection.indexOf(':');
   if (idx <= 0) {
-    return { provider: 'google_genai', modelName: 'gemini-helium' };
+    return { provider: '', modelName: '' };
   }
   return {
     provider: selection.slice(0, idx),
@@ -55,7 +31,9 @@ function parseModelSelection(selection: string): {
 
 function formatRepoLabel(repo: RepositoryResponse): string {
   const shortName = repo.repo_url.replace(/^https?:\/\/github\.com\//i, '');
-  return `${shortName} (${repo.branch} · ${repo.framework})`;
+  const chunks = repo.index_summary?.total_chunks ?? 0;
+  const gNodes = repo.index_summary?.graph_nodes_count ?? 0;
+  return `${shortName} (${repo.branch} · ${repo.framework} · ${chunks} chunks · ${gNodes} graph nodes)`;
 }
 
 function generateStreamId(): string {
@@ -69,14 +47,10 @@ function LaunchRunContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const {
-    dataMode,
     apiUrl,
-    repos,
     objectives,
-    addRun,
     addObjective,
     removeObjective,
-    setObjectives,
     showToast,
   } = useApp();
 
@@ -84,21 +58,16 @@ function LaunchRunContent() {
 
   const initialUrlParam = searchParams.get('url');
   const [targetUrl, setTargetUrl] = useState<string>(
-    initialUrlParam && initialUrlParam.trim()
-      ? initialUrlParam.trim()
-      : dataMode === 'live'
-        ? ''
-        : 'https://staging.acme.dev/checkout',
+    initialUrlParam && initialUrlParam.trim() ? initialUrlParam.trim() : '',
   );
   const [urlError, setUrlError] = useState<string>('');
-  const [selectedRepoId, setSelectedRepoId] = useState<string>(
-    dataMode === 'live' ? '' : (repos[0]?.id ?? 'repo_acme'),
-  );
-  const [modelOptions, setModelOptions] = useState<ModelOption[]>(DEFAULT_MODELS);
-  const [selectedModelId, setSelectedModelId] = useState<string>(
-    `${DEFAULT_MODELS[0]?.provider ?? 'google_genai'}:${DEFAULT_MODELS[0]?.model_name ?? 'gemini-helium'}`,
-  );
-  const [liveRepos, setLiveRepos] = useState<RepositoryResponse[] | null>(null);
+  const [submitError, setSubmitError] = useState<string>('');
+  const [catalogError, setCatalogError] = useState<string>('');
+  const [loadingConfig, setLoadingConfig] = useState<boolean>(true);
+  const [selectedRepoId, setSelectedRepoId] = useState<string>('');
+  const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [liveRepos, setLiveRepos] = useState<RepositoryResponse[]>([]);
   const [personaCount, setPersonaCount] = useState<number>(3);
   const [maxTurns, setMaxTurns] = useState<number>(60);
   const [objectiveInput, setObjectiveInput] = useState<string>('');
@@ -112,81 +81,67 @@ function LaunchRunContent() {
     }
   }, [initialUrlParam]);
 
+  const loadConfig = useCallback(async () => {
+    setLoadingConfig(true);
+    setCatalogError('');
+    try {
+      const [catalog, fetchedRepos] = await Promise.all([
+        getAvailableModels(apiUrl),
+        listRepositories(undefined, apiUrl),
+      ]);
+      const models = Array.isArray(catalog.models) ? catalog.models : [];
+      setModelOptions(models);
+      const preferred =
+        catalog.default_provider && catalog.default_model
+          ? `${catalog.default_provider}:${catalog.default_model}`
+          : '';
+      if (preferred && models.some((m) => `${m.provider}:${m.model_name}` === preferred)) {
+        setSelectedModelId(preferred);
+      } else if (models[0]) {
+        setSelectedModelId(`${models[0].provider}:${models[0].model_name}`);
+      } else {
+        setSelectedModelId('');
+      }
+      setLiveRepos(fetchedRepos);
+      setSelectedRepoId((prev) =>
+        prev && fetchedRepos.some((r) => r.id === prev) ? prev : (fetchedRepos[0]?.id ?? ''),
+      );
+    } catch (err) {
+      setModelOptions([]);
+      setLiveRepos([]);
+      setCatalogError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach FastAPI backend',
+      );
+    } finally {
+      setLoadingConfig(false);
+    }
+  }, [apiUrl]);
+
   useEffect(() => {
-    if (dataMode !== 'live') {
-      setModelOptions(DEFAULT_MODELS);
-      setLiveRepos(null);
-      return;
-    }
-
-    setSelectedRepoId((prev) => (prev === 'repo_acme' || prev === 'repo_api' ? '' : prev));
-    if (!initialUrlParam) {
-      setTargetUrl((prev) => (prev === 'https://staging.acme.dev/checkout' ? '' : prev));
-    }
-
-    let ignore = false;
-    Promise.all([getAvailableModels(apiUrl), listRepositories(undefined, apiUrl)])
-      .then(([catalog, fetchedRepos]) => {
-        if (ignore) return;
-        const models = catalog.models?.length ? catalog.models : DEFAULT_MODELS;
-        setModelOptions(models);
-        const preferred = `${catalog.default_provider}:${catalog.default_model}`;
-        const hasPreferred = models.some(
-          (m) => `${m.provider}:${m.model_name}` === preferred,
-        );
-        if (hasPreferred) {
-          setSelectedModelId(preferred);
-        } else if (models[0]) {
-          setSelectedModelId(`${models[0].provider}:${models[0].model_name}`);
-        }
-        setLiveRepos(fetchedRepos);
-        setSelectedRepoId((prev) =>
-          fetchedRepos.length > 0 && fetchedRepos.some((r) => r.id === prev)
-            ? prev
-            : fetchedRepos[0]?.id ?? '',
-        );
-      })
-      .catch(() => {
-        if (ignore) return;
-        setModelOptions(DEFAULT_MODELS);
-        setLiveRepos(null);
-      });
-
-    return () => {
-      ignore = true;
-    };
-  }, [apiUrl, dataMode, initialUrlParam]);
-
-  const repoChoices = useMemo<RepoChoice[]>(() => {
-    if (dataMode === 'live') {
-      return (liveRepos ?? []).map((r) => ({ id: r.id, label: formatRepoLabel(r) }));
-    }
-    return repos.map((r) => ({
-      id: r.id,
-      label: `${r.repo_url.replace(/^https?:\/\/github\.com\//i, '')} (${r.branch} · ${r.framework})`,
-    }));
-  }, [dataMode, liveRepos, repos]);
+    void loadConfig();
+  }, [loadConfig]);
 
   const { provider, modelName } = useMemo(
     () => parseModelSelection(selectedModelId),
     [selectedModelId],
   );
 
-  const previewPayload = useMemo(() => {
-    const payload: TestRunCreateRequest & { repo_id?: string | null } = {
-      project_id: 'proj-staging-demo',
-      target_url: targetUrl.trim(),
-      repo_id: selectedRepoId || null,
-      persona_count: personaCount,
-      max_turns: maxTurns,
-      objectives,
-      provider,
-      model_name: modelName,
-      use_live_browser: useLiveBrowser,
-      record_traces: recordTraces,
-    };
-    return payload;
-  }, [
+  const previewPayload = useMemo<TestRunCreateRequest>(() => ({
+    project_id: null,
+    target_url: targetUrl.trim(),
+    repo_id: selectedRepoId || null,
+    persona_count: personaCount,
+    max_turns: maxTurns,
+    objectives,
+    provider: provider || null,
+    model_name: modelName || null,
+    use_live_browser: useLiveBrowser,
+    record_traces: recordTraces,
+  }), [
     modelName,
     objectives,
     personaCount,
@@ -198,38 +153,11 @@ function LaunchRunContent() {
     useLiveBrowser,
   ]);
 
-  const applyPreset = (key: keyof typeof PRESETS) => {
-    const preset = PRESETS[key];
-    setTargetUrl(preset.url);
-    setUrlError('');
-    setObjectives(preset.objectives);
-  };
-
   const handleAddObjective = () => {
     const trimmed = objectiveInput.trim();
     if (!trimmed) return;
     addObjective(trimmed);
     setObjectiveInput('');
-  };
-
-  const launchSandboxFallback = (cleanUrl: string, reason?: string) => {
-    const fallbackId = `run_${Math.floor(1000 + Math.random() * 9000)}`;
-    addRun({
-      id: fallbackId,
-      url: cleanUrl,
-      status: 'healed',
-      personas: personaCount,
-      healed: 1,
-      provider,
-    });
-    showToast(
-      reason
-        ? `Live API unavailable (${reason}) — started sandbox run ${fallbackId}`
-        : `Launched swarm run ${fallbackId}`,
-    );
-    router.push(
-      `/app/trace?runId=${encodeURIComponent(fallbackId)}&url=${encodeURIComponent(cleanUrl)}`,
-    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -241,24 +169,12 @@ function LaunchRunContent() {
       return;
     }
     setUrlError('');
-
-    if (dataMode !== 'live') {
-      launchSandboxFallback(cleanUrl);
-      return;
-    }
+    setSubmitError('');
 
     const streamId = generateStreamId();
     const requestBody: TestRunCreateRequest = {
-      project_id: 'proj-staging-demo',
-      repo_id: selectedRepoId || null,
+      ...previewPayload,
       target_url: cleanUrl,
-      objectives,
-      persona_count: personaCount,
-      max_turns: maxTurns,
-      provider,
-      model_name: modelName,
-      use_live_browser: useLiveBrowser,
-      record_traces: recordTraces,
       stream_id: streamId,
     };
 
@@ -272,17 +188,14 @@ function LaunchRunContent() {
       });
       router.push(`/app/trace?${params.toString()}`);
     } catch (err) {
-      if (err instanceof ApiError && err.status !== 0) {
-        showToast(err.detail);
-      } else {
-        const msg =
-          err instanceof ApiError
-            ? err.detail
-            : err instanceof Error
-              ? err.message
-              : 'Request failed';
-        launchSandboxFallback(cleanUrl, msg);
-      }
+      const msg =
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Failed to launch swarm run';
+      setSubmitError(msg);
+      showToast(msg);
     } finally {
       setSubmitting(false);
     }
@@ -290,6 +203,25 @@ function LaunchRunContent() {
 
   return (
     <section className="app-section" aria-label="Launch Swarm Run">
+      {catalogError ? (
+        <div
+          className="panel"
+          style={{
+            borderColor: 'rgba(220, 38, 38, 0.35)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '10px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: '13px', color: 'var(--err)' }}>{catalogError}</span>
+          <button type="button" className="btn btn-secondary" onClick={() => void loadConfig()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
       <div className="split-2">
         <form
           className="panel"
@@ -307,32 +239,7 @@ function LaunchRunContent() {
             }}
           >
             <h2 style={{ fontSize: '18px' }}>Configure Swarm Run</h2>
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ height: '28px', fontSize: '12px' }}
-                onClick={() => applyPreset('checkout')}
-              >
-                Checkout
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ height: '28px', fontSize: '12px' }}
-                onClick={() => applyPreset('auth')}
-              >
-                Auth
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ height: '28px', fontSize: '12px' }}
-                onClick={() => applyPreset('docs')}
-              >
-                Docs
-              </button>
-            </div>
+            {loadingConfig ? <span className="badge badge-brand">Loading config…</span> : null}
           </div>
 
           <div className="field-group">
@@ -367,9 +274,9 @@ function LaunchRunContent() {
                 value={selectedRepoId}
                 onChange={(e) => setSelectedRepoId(e.target.value)}
               >
-                {repoChoices.map((repo) => (
+                {liveRepos.map((repo) => (
                   <option key={repo.id} value={repo.id}>
-                    {repo.label}
+                    {formatRepoLabel(repo)}
                   </option>
                 ))}
                 <option value="">None (Browser-only mode)</option>
@@ -382,16 +289,23 @@ function LaunchRunContent() {
                 id="run-provider-select"
                 name="provider"
                 value={selectedModelId}
+                disabled={modelOptions.length === 0}
                 onChange={(e) => setSelectedModelId(e.target.value)}
               >
-                {modelOptions.map((model) => {
-                  const value = `${model.provider}:${model.model_name}`;
-                  return (
-                    <option key={model.id || value} value={value}>
-                      {model.provider} / {model.model_name}
-                    </option>
-                  );
-                })}
+                {modelOptions.length === 0 ? (
+                  <option value="">
+                    {loadingConfig ? 'Loading models…' : 'No models loaded'}
+                  </option>
+                ) : (
+                  modelOptions.map((model) => {
+                    const value = `${model.provider}:${model.model_name}`;
+                    return (
+                      <option key={model.id || value} value={value}>
+                        {model.provider} / {model.model_name}
+                      </option>
+                    );
+                  })
+                )}
               </select>
             </div>
           </div>
@@ -438,7 +352,7 @@ function LaunchRunContent() {
                 className="input"
                 style={{ flex: '1 1 180px', minWidth: 0 }}
                 autoComplete="off"
-                placeholder="Add objective e.g. Verify promo code edge cases…"
+                placeholder="Add objective e.g. Verify signup validation…"
                 value={objectiveInput}
                 onChange={(e) => setObjectiveInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -456,26 +370,28 @@ function LaunchRunContent() {
                 Add
               </button>
             </div>
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: '6px',
-                marginTop: '6px',
-              }}
-            >
-              {objectives.map((obj, idx) => (
-                <button
-                  key={`${obj}-${idx}`}
-                  type="button"
-                  className="badge badge-wrap"
-                  onClick={() => removeObjective(idx)}
-                  aria-label={`Remove objective ${obj}`}
-                >
-                  {obj} ×
-                </button>
-              ))}
-            </div>
+            {objectives.length > 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '6px',
+                  marginTop: '6px',
+                }}
+              >
+                {objectives.map((obj, idx) => (
+                  <button
+                    key={`${obj}-${idx}`}
+                    type="button"
+                    className="badge badge-wrap"
+                    onClick={() => removeObjective(idx)}
+                    aria-label={`Remove objective ${obj}`}
+                  >
+                    {obj} ×
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '18px' }}>
@@ -496,6 +412,12 @@ function LaunchRunContent() {
               Record execution traces &amp; SSE frames
             </label>
           </div>
+
+          {submitError ? (
+            <div className="field-err" aria-live="polite">
+              {submitError}
+            </div>
+          ) : null}
 
           <button
             type="submit"
@@ -525,7 +447,7 @@ function LaunchRunContent() {
               style={{ fontSize: '12px', color: 'var(--ink-3)' }}
               translate="no"
             >
-              POST /api/test-runs
+              POST /api/test-runs/start
             </span>
           </div>
           <pre

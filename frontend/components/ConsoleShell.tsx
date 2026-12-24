@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import { ApiError } from '@/lib/api';
 import { useApp } from './AppProvider';
 
 interface NavRoute {
@@ -18,7 +19,7 @@ const CONSOLE_ROUTES: NavRoute[] = [
   { href: '/app/run', label: 'Launch Swarm Run', breadcrumb: 'Launch Swarm Run', shortcut: '2' },
   { href: '/app/trace', label: 'Live Trace Studio', breadcrumb: 'Live Trace Studio', badge: 'SSE' },
   { href: '/app/findings', label: 'Findings & Triage', breadcrumb: 'Findings & Triage' },
-  { href: '/app/repos', label: 'Repositories & RAG', breadcrumb: 'Repositories & RAG' },
+  { href: '/app/repos', label: 'Repositories & Graph RAG', breadcrumb: 'Repositories & Graph RAG' },
   { href: '/app/agents', label: 'Agents & Models', breadcrumb: 'Agents & Models' },
   { href: '/app/settings', label: 'Settings', breadcrumb: 'Settings' },
 ];
@@ -29,18 +30,63 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const {
-    dataMode,
     backendOnline,
     liveFindingsCount,
     user,
-    findings,
-    setDataMode,
+    authLoading,
+    refreshBackendStatus,
     showToast,
     openCmdk,
     toggleTheme,
     openAuth,
+    loginWithApi,
+    signupWithApi,
     logout,
   } = useApp();
+
+  const [gateMode, setGateMode] = useState<'login' | 'signup'>('login');
+  const [gateEmail, setGateEmail] = useState<string>('');
+  const [gatePassword, setGatePassword] = useState<string>('');
+  const [gateFullName, setGateFullName] = useState<string>('');
+  const [gateError, setGateError] = useState<string>('');
+  const [gateBusy, setGateBusy] = useState<boolean>(false);
+
+  const handleGateSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const cleanEmail = gateEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setGateError('Enter a valid email address.');
+      return;
+    }
+    if (gatePassword.length < 4) {
+      setGateError('Password must be at least 4 characters.');
+      return;
+    }
+    setGateError('');
+    setGateBusy(true);
+    try {
+      const signedIn =
+        gateMode === 'login'
+          ? await loginWithApi({ email: cleanEmail, password: gatePassword })
+          : await signupWithApi({
+              email: cleanEmail,
+              password: gatePassword,
+              full_name: gateFullName.trim() || null,
+            });
+      setGatePassword('');
+      showToast(`Signed in as ${signedIn.email}`);
+    } catch (err) {
+      setGateError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Authentication failed',
+      );
+    } finally {
+      setGateBusy(false);
+    }
+  };
 
   useEffect(() => {
     setPendingHref(null);
@@ -151,11 +197,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                 >
                   <span>{route.label}</span>
                   {isFindings ? (
-                    <span className="kbd-chip num">
-                      {dataMode === 'live' && liveFindingsCount !== null
-                        ? liveFindingsCount
-                        : findings.length}
-                    </span>
+                    <span className="kbd-chip num">{liveFindingsCount ?? 0}</span>
                   ) : route.badge ? (
                     <span
                       className="badge badge-brand"
@@ -185,36 +227,26 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--ink-2)', gap: '6px' }}>
-            <span>Data Mode</span>
+            <span>Backend</span>
             <button
               type="button"
               className={`badge ${
-                dataMode === 'live'
-                  ? backendOnline === false
-                    ? 'badge-warn'
-                    : 'badge-ok'
-                  : ''
+                backendOnline === true
+                  ? 'badge-ok'
+                  : backendOnline === false
+                    ? 'badge-err'
+                    : 'badge-brand'
               }`}
               style={{ cursor: 'pointer', border: 0 }}
-              title="Click to toggle between Live API and Sandbox mode"
+              title="Click to re-check FastAPI backend health"
               onClick={() => {
-                const next = dataMode === 'live' ? 'sandbox' : 'live';
-                setDataMode(next);
-                showToast(
-                  next === 'live'
-                    ? 'Switched to Live FastAPI Backend mode'
-                    : 'Switched to Demo Sandbox mode',
-                );
+                void refreshBackendStatus().then((ok) => {
+                  showToast(ok ? 'Backend is online' : 'Backend unreachable');
+                });
               }}
             >
               <span className="badge-dot" aria-hidden="true" />
-              {dataMode === 'live'
-                ? backendOnline === false
-                  ? 'Live · Offline'
-                  : 'Live · Online'
-                : backendOnline
-                  ? 'Sandbox · API Up'
-                  : 'Sandbox'}
+              {backendOnline === true ? 'Online' : backendOnline === false ? 'Offline' : 'Checking…'}
             </button>
           </div>
           <div
@@ -225,9 +257,9 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               whiteSpace: 'nowrap',
             }}
             translate="no"
-            title={user?.email ?? 'demo@agentswarm.dev'}
+            title={user?.email ?? 'Not signed in'}
           >
-            {user?.email ?? 'demo@agentswarm.dev'}
+            {user?.email ?? 'Not signed in'}
           </div>
           <div style={{ display: 'flex', gap: '6px', marginTop: '2px' }}>
             {user ? (
@@ -275,7 +307,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
               </svg>
             </button>
             <span className="mono topbar-project-prefix" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
-              proj-staging-demo /
+              AgentSwarm /
             </span>
             <strong className="topbar-breadcrumb">
               {activeRoute.breadcrumb}
@@ -332,7 +364,132 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
         </header>
 
         <main key={pathname} className="app-content app-page-enter" id="main-content">
-          {children}
+          {authLoading ? (
+            <div
+              className="panel"
+              style={{
+                maxWidth: '460px',
+                margin: '48px auto',
+                textAlign: 'center',
+                padding: '28px',
+                color: 'var(--ink-2)',
+              }}
+            >
+              Verifying your AgentSwarm session…
+            </div>
+          ) : !user ? (
+            <form
+              className="panel"
+              style={{
+                maxWidth: '460px',
+                margin: '32px auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '14px',
+                padding: '28px',
+              }}
+              onSubmit={handleGateSubmit}
+              noValidate
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <h1 style={{ fontSize: '20px' }}>
+                  {gateMode === 'login' ? 'Sign in to AgentSwarm' : 'Create your AgentSwarm account'}
+                </h1>
+                <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+                  An email account is required to run tests, view your isolated history, and manage screenshots.
+                </p>
+              </div>
+
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <button
+                  type="button"
+                  className={`choice-pill${gateMode === 'login' ? ' active' : ''}`}
+                  onClick={() => {
+                    setGateMode('login');
+                    setGateError('');
+                  }}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  className={`choice-pill${gateMode === 'signup' ? ' active' : ''}`}
+                  onClick={() => {
+                    setGateMode('signup');
+                    setGateError('');
+                  }}
+                >
+                  Sign Up
+                </button>
+              </div>
+
+              {gateMode === 'signup' ? (
+                <div className="field-group">
+                  <label htmlFor="gate-fullname">Full Name (optional)</label>
+                  <input
+                    id="gate-fullname"
+                    type="text"
+                    className="input"
+                    autoComplete="name"
+                    value={gateFullName}
+                    onChange={(e) => setGateFullName(e.target.value)}
+                    placeholder="QA Engineer"
+                  />
+                </div>
+              ) : null}
+
+              <div className="field-group">
+                <label htmlFor="gate-email">Email</label>
+                <input
+                  id="gate-email"
+                  type="email"
+                  className="input"
+                  autoComplete="email"
+                  spellCheck={false}
+                  value={gateEmail}
+                  onChange={(e) => setGateEmail(e.target.value)}
+                  placeholder="you@company.com"
+                />
+              </div>
+
+              <div className="field-group">
+                <label htmlFor="gate-password">Password</label>
+                <input
+                  id="gate-password"
+                  type="password"
+                  className="input"
+                  autoComplete={gateMode === 'login' ? 'current-password' : 'new-password'}
+                  value={gatePassword}
+                  onChange={(e) => setGatePassword(e.target.value)}
+                  placeholder="Enter password"
+                />
+              </div>
+
+              {gateError ? (
+                <div className="field-err" aria-live="polite">
+                  {gateError}
+                </div>
+              ) : null}
+
+              <button type="submit" className="btn btn-primary btn-pill" disabled={gateBusy}>
+                {gateBusy
+                  ? 'Authenticating…'
+                  : gateMode === 'login'
+                    ? 'Sign in to Console'
+                    : 'Create Account & Continue'}
+              </button>
+
+              <div style={{ fontSize: '11.5px', color: 'var(--ink-3)', textAlign: 'center' }}>
+                Backend status:{' '}
+                <strong style={{ color: backendOnline === true ? 'var(--ok)' : backendOnline === false ? 'var(--err)' : 'var(--ink-2)' }}>
+                  {backendOnline === true ? 'Online' : backendOnline === false ? 'Offline' : 'Checking…'}
+                </strong>
+                {' · '}Screenshots auto-expire after 12 hours
+              </div>
+            </form>
+          ) : (
+            children
+          )}
         </main>
       </div>
     </div>

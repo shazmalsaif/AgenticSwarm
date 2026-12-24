@@ -11,7 +11,10 @@ import React, {
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/components/AppProvider';
 import {
+  ApiError,
   clearApiCache,
+  deleteRunMedia,
+  deleteTestRun,
   getStreamState,
   getTestRun,
   getTestRunStreamUrl,
@@ -19,7 +22,6 @@ import {
   resolveMediaUrl,
   stopTestRunStream,
 } from '@/lib/api';
-import { TRACE_STEPS } from '@/lib/demo-data';
 import type { TestRunResponse } from '@/lib/types';
 
 type InspectorTab = 'network' | 'dom' | 'rag';
@@ -156,7 +158,7 @@ function mapRunArtifactsToSteps(
 function TraceStudioContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { dataMode, apiUrl, runs, addRun, refreshBackendStatus, showToast } = useApp();
+  const { apiUrl, refreshBackendStatus, showToast } = useApp();
 
   const paramRunId = searchParams.get('runId') ?? '';
   const paramStreamId = searchParams.get('streamId') ?? '';
@@ -177,6 +179,7 @@ function TraceStudioContent() {
   const [traceTab, setTraceTab] = useState<InspectorTab>('network');
   const [viewMode, setViewMode] = useState<'frames' | 'video'>('frames');
   const [stopDialogOpen, setStopDialogOpen] = useState<boolean>(false);
+  const [cleanupBusy, setCleanupBusy] = useState<'media' | 'run' | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const stopDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -190,83 +193,59 @@ function TraceStudioContent() {
 
   const sessionOptions = useMemo(() => {
     const map = new Map<string, { id: string; url: string; label?: string }>();
-    if (dataMode === 'live') {
-      if (paramStreamId && !loadedRun) {
-        const streamKey = `stream:${paramStreamId}`;
-        const rawUrl = paramUrl || 'Live stream';
-        const host = rawUrl.replace(/^https?:\/\//, '');
-        map.set(streamKey, {
-          id: streamKey,
-          url: rawUrl,
-          label: `LIVE · ${host}`,
-        });
-      }
-      for (const r of liveRunList) {
-        map.set(r.id, { id: r.id, url: r.target_url });
-      }
-      if (loadedRun && !map.has(loadedRun.id)) {
-        map.set(loadedRun.id, { id: loadedRun.id, url: loadedRun.target_url });
-      }
-      if (paramRunId && !paramRunId.startsWith('run_84') && !map.has(paramRunId)) {
-        map.set(paramRunId, {
-          id: paramRunId,
-          url: paramUrl || '',
-        });
-      }
-      return Array.from(map.values());
+    if (paramStreamId && !loadedRun) {
+      const streamKey = `stream:${paramStreamId}`;
+      const rawUrl = paramUrl || 'Live stream';
+      const host = rawUrl.replace(/^https?:\/\//, '');
+      map.set(streamKey, {
+        id: streamKey,
+        url: rawUrl,
+        label: `LIVE · ${host}`,
+      });
     }
-
-    for (const r of runs) {
-      map.set(r.id, { id: r.id, url: r.url });
+    for (const r of liveRunList) {
+      map.set(r.id, { id: r.id, url: r.target_url });
+    }
+    if (loadedRun && !map.has(loadedRun.id)) {
+      map.set(loadedRun.id, { id: loadedRun.id, url: loadedRun.target_url });
     }
     if (paramRunId && !map.has(paramRunId)) {
       map.set(paramRunId, {
         id: paramRunId,
-        url: paramUrl || 'https://staging.acme.dev/checkout',
+        url: paramUrl || '',
       });
     }
     return Array.from(map.values());
-  }, [dataMode, liveRunList, loadedRun, paramRunId, paramStreamId, paramUrl, runs]);
+  }, [liveRunList, loadedRun, paramRunId, paramStreamId, paramUrl]);
 
-  const activeRunId =
-    dataMode === 'live'
-      ? paramRunId && !paramRunId.startsWith('run_84')
-        ? paramRunId
-        : paramStreamId && !loadedRun
-          ? `stream:${paramStreamId}`
-          : loadedRun?.id || sessionOptions[0]?.id || ''
-      : paramRunId || sessionOptions[0]?.id || 'run_84f2';
+  const activeRunId = paramRunId
+    ? paramRunId
+    : paramStreamId && !loadedRun
+      ? `stream:${paramStreamId}`
+      : loadedRun?.id || sessionOptions[0]?.id || '';
+
   const activeRunUrl =
     paramUrl ||
     loadedRun?.target_url ||
     sessionOptions.find((s) => s.id === activeRunId)?.url ||
-    (dataMode === 'live' ? '' : 'https://staging.acme.dev/checkout');
+    '';
 
   useEffect(() => {
-    if (dataMode !== 'live') {
-      setLiveRunList([]);
-      return;
-    }
     let ignore = false;
-    listTestRuns(undefined, apiUrl)
+    listTestRuns({ skipCache: true }, apiUrl)
       .then((list) => {
         if (!ignore) setLiveRunList(list);
       })
       .catch(() => {
-        // Fallback silently to context runs
+        if (!ignore) setLiveRunList([]);
       });
     return () => {
       ignore = true;
     };
-  }, [apiUrl, dataMode]);
+  }, [apiUrl]);
 
   useEffect(() => {
-    if (
-      dataMode !== 'live' ||
-      !activeRunId ||
-      activeRunId.startsWith('stream:') ||
-      activeRunId.startsWith('run_84')
-    ) {
+    if (!activeRunId || activeRunId.startsWith('stream:')) {
       if (!paramStreamId) {
         setLoadedRun(null);
       }
@@ -283,14 +262,14 @@ function TraceStudioContent() {
     return () => {
       ignore = true;
     };
-  }, [activeRunId, apiUrl, dataMode, paramStreamId]);
+  }, [activeRunId, apiUrl, paramStreamId]);
 
   useEffect(() => {
     setStreamFrames([]);
     setStreamLogs([]);
     setSseStage('');
 
-    if (!paramStreamId || dataMode !== 'live') {
+    if (!paramStreamId) {
       setSseStatus('idle');
       return;
     }
@@ -333,14 +312,6 @@ function TraceStudioContent() {
               .then((res) => {
                 setLoadedRun(res);
                 setLiveRunList((prev) => [res, ...prev.filter((r) => r.id !== res.id)]);
-                addRun({
-                  id: res.id,
-                  url: res.target_url,
-                  status: res.status,
-                  personas: res.personas_count,
-                  healed: res.healed_count,
-                  provider: res.provider ?? 'deterministic',
-                });
               })
               .catch(() => {});
           }
@@ -402,14 +373,6 @@ function TraceStudioContent() {
             .then((res) => {
               setLoadedRun(res);
               setLiveRunList((prev) => [res, ...prev.filter((r) => r.id !== res.id)]);
-              addRun({
-                id: res.id,
-                url: res.target_url,
-                status: res.status,
-                personas: res.personas_count,
-                healed: res.healed_count,
-                provider: res.provider ?? 'deterministic',
-              });
             })
             .catch(() => {});
         }
@@ -440,7 +403,7 @@ function TraceStudioContent() {
         eventSourceRef.current = null;
       }
     };
-  }, [addRun, apiUrl, dataMode, paramStreamId, refreshBackendStatus]);
+  }, [apiUrl, paramStreamId, refreshBackendStatus]);
 
   const steps = useMemo<DisplayTraceStep[]>(() => {
     if (streamFrames.length > 0) {
@@ -488,7 +451,7 @@ function TraceStudioContent() {
       }
     }
 
-    if (paramStreamId && dataMode === 'live') {
+    if (paramStreamId) {
       return [
         {
           id: `live-init-${paramStreamId}`,
@@ -510,24 +473,8 @@ function TraceStudioContent() {
       ];
     }
 
-    if (dataMode === 'live') {
-      return [];
-    }
-
-    return TRACE_STEPS.map((st, idx) => ({
-      id: `demo-${idx}`,
-      agent: st.agent,
-      action: st.action,
-      url: paramUrl || st.url,
-      http: st.http,
-      cursor: st.cursor,
-      locator: st.locator,
-      net: st.net,
-      dom: st.dom,
-      rag: st.rag,
-      screenshotB64: null,
-    }));
-  }, [activeRunUrl, dataMode, loadedRun, paramStreamId, paramUrl, sseStage, sseStatus, streamFrames, streamLogs]);
+    return [];
+  }, [activeRunUrl, loadedRun, paramStreamId, sseStage, sseStatus, streamFrames, streamLogs]);
 
   const clampedStep = steps.length > 0 ? Math.min(traceStep, steps.length - 1) : 0;
   const activeStep: DisplayTraceStep | null = steps[clampedStep] ?? steps[0] ?? null;
@@ -576,7 +523,7 @@ function TraceStudioContent() {
 
   const handleConfirmStop = () => {
     setTracePlaying(false);
-    if (paramStreamId && dataMode === 'live') {
+    if (paramStreamId) {
       stopTestRunStream(paramStreamId, apiUrl).catch(() => {});
     }
     if (eventSourceRef.current) {
@@ -586,10 +533,52 @@ function TraceStudioContent() {
     }
     setStopDialogOpen(false);
     showToast(
-      paramStreamId && dataMode === 'live'
+      paramStreamId
         ? 'Stop requested — wrapping up swarm session cleanly'
         : 'Swarm session paused cleanly',
     );
+  };
+
+  const handleDeleteRunMedia = async () => {
+    if (!loadedRun || cleanupBusy) return;
+    setCleanupBusy('media');
+    try {
+      await deleteRunMedia(loadedRun.id, apiUrl);
+      const refreshed = await getTestRun(loadedRun.id, apiUrl);
+      setLoadedRun(refreshed);
+      setLiveRunList((prev) => prev.map((r) => (r.id === refreshed.id ? refreshed : r)));
+      showToast('Deleted screenshots & video for this run (report preserved)');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete run screenshots');
+    } finally {
+      setCleanupBusy(null);
+    }
+  };
+
+  const handleDeleteSavedRun = async () => {
+    if (!loadedRun || cleanupBusy) return;
+    setCleanupBusy('run');
+    try {
+      const deletedId = loadedRun.id;
+      await deleteTestRun(deletedId, apiUrl);
+      const remaining = liveRunList.filter((r) => r.id !== deletedId);
+      setLiveRunList(remaining);
+      setLoadedRun(null);
+      setTraceStep(0);
+      void refreshBackendStatus();
+      showToast(`Deleted run ${deletedId}`);
+      if (remaining[0]) {
+        router.push(
+          `/app/trace?runId=${encodeURIComponent(remaining[0].id)}&url=${encodeURIComponent(remaining[0].target_url)}`,
+        );
+      } else {
+        router.push('/app/trace');
+      }
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete run');
+    } finally {
+      setCleanupBusy(null);
+    }
   };
 
   const sseBadge = useMemo(() => {
@@ -597,16 +586,19 @@ function TraceStudioContent() {
       return { cls: 'badge-ok', text: sseStage || 'SSE Streaming' };
     }
     if (sseStatus === 'completed') {
-      return { cls: 'badge-heal', text: 'SSE Completed' };
+      return { cls: 'badge-heal', text: 'Run Completed' };
     }
     if (sseStatus === 'paused') {
-      return { cls: 'badge-warn', text: 'SSE Paused' };
+      return { cls: 'badge-warn', text: 'Paused' };
     }
     if (sseStatus === 'error') {
       return { cls: 'badge-err', text: 'SSE Reconnect Needed' };
     }
-    return { cls: 'badge-ok', text: 'SSE Ready' };
-  }, [sseStage, sseStatus]);
+    if (loadedRun) {
+      return { cls: 'badge-brand', text: 'Saved Replay' };
+    }
+    return { cls: '', text: 'Idle' };
+  }, [loadedRun, sseStage, sseStatus]);
 
   const inspectorText = !activeStep
     ? 'No live trace selected yet. Launch a run to inspect Network, DOM, and Code RAG details.'
@@ -658,6 +650,7 @@ function TraceStudioContent() {
           <button
             type="button"
             className="btn btn-secondary"
+            disabled={steps.length === 0}
             onClick={() => {
               setTracePlaying(false);
               setTraceStep((prev) => (prev - 1 + steps.length) % steps.length);
@@ -668,6 +661,7 @@ function TraceStudioContent() {
           <button
             type="button"
             className="btn btn-brand"
+            disabled={steps.length === 0}
             onClick={() => setTracePlaying((prev) => !prev)}
           >
             {tracePlaying ? 'Pause' : 'Play'}
@@ -675,6 +669,7 @@ function TraceStudioContent() {
           <button
             type="button"
             className="btn btn-secondary"
+            disabled={steps.length === 0}
             onClick={() => {
               setTracePlaying(false);
               setTraceStep((prev) => (prev + 1) % steps.length);
@@ -713,13 +708,34 @@ function TraceStudioContent() {
               </button>
             </div>
           ) : null}
-          <button
-            type="button"
-            className="btn btn-danger"
-            onClick={() => setStopDialogOpen(true)}
-          >
-            Stop Run
-          </button>
+          {sseStatus === 'streaming' ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => setStopDialogOpen(true)}
+            >
+              Stop Run
+            </button>
+          ) : loadedRun ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={cleanupBusy !== null}
+                onClick={() => void handleDeleteRunMedia()}
+              >
+                {cleanupBusy === 'media' ? 'Clearing…' : 'Delete Screenshots'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={cleanupBusy !== null}
+                onClick={() => void handleDeleteSavedRun()}
+              >
+                {cleanupBusy === 'run' ? 'Deleting…' : 'Delete Run'}
+              </button>
+            </>
+          ) : null}
         </div>
       </div>
 
@@ -884,11 +900,7 @@ function TraceStudioContent() {
                 ) : (
                   <div className="browser-canvas">
                     <div className="sim-box">
-                      <div className="sim-title">Active Route Inspection</div>
-                      <div className="sim-row">
-                        <span>Persona</span>
-                        <span>Guest Mobile Shopper</span>
-                      </div>
+                      <div className="sim-title">Active Step Telemetry</div>
                       <div className="sim-row">
                         <span>Agent</span>
                         <span className="mono">{activeStep.agent}</span>
@@ -900,16 +912,11 @@ function TraceStudioContent() {
                     </div>
 
                     <div className="sim-box">
-                      <div className="sim-title">Target Element</div>
+                      <div className="sim-title">Target Locator</div>
                       <div className="sim-row">
-                        <span>Role</span>
-                        <span className="mono">button</span>
+                        <span>Selector</span>
+                        <span className="mono">{activeStep.locator}</span>
                       </div>
-                      <div className="sim-row">
-                        <span>Name</span>
-                        <span className="mono">Checkout</span>
-                      </div>
-                      <div className="sim-btn targeted">Checkout</div>
                     </div>
 
                     <div

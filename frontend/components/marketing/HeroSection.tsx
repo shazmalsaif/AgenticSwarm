@@ -3,7 +3,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useApp } from '@/components/AppProvider';
 import { HERO_SCENARIOS, type HeroScenario } from '@/lib/demo-data';
 
 const SCENARIO_KEYS: HeroScenario['key'][] = ['drift', 'regression', 'overlay'];
@@ -82,7 +81,6 @@ const HeroBackdrop = React.memo(function HeroBackdrop() {
 
 export function HeroSection() {
   const router = useRouter();
-  const { addRun, showToast } = useApp();
 
   const [targetUrl, setTargetUrl] = useState('https://staging.acme.dev/checkout');
   const [urlError, setUrlError] = useState('');

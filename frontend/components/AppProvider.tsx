@@ -21,19 +21,9 @@ import {
   setStoredToken,
   signup as apiSignup,
 } from '@/lib/api';
-import {
-  INITIAL_OBJECTIVES,
-  INITIAL_SANDBOX_FINDINGS,
-  INITIAL_SANDBOX_REPOS,
-  INITIAL_SANDBOX_RUNS,
-} from '@/lib/demo-data';
 import type {
-  DataMode,
-  FindingStatus,
+  HealthResponse,
   MotionMode,
-  SandboxFinding,
-  SandboxRepo,
-  SandboxRun,
   ThemeMode,
   ToastItem,
   UserLogin,
@@ -43,29 +33,25 @@ import type {
 
 export const THEME_STORAGE_KEY = 'agentswarm-saas-v4-theme';
 export const MOTION_STORAGE_KEY = 'agentswarm-saas-v4-motion';
-export const DATA_MODE_STORAGE_KEY = 'agentswarm-data-mode';
 
 export interface AppContextValue {
   theme: ThemeMode;
   motion: MotionMode;
   apiUrl: string;
-  dataMode: DataMode;
   backendOnline: boolean | null;
+  backendHealth: HealthResponse | null;
   liveFindingsCount: number | null;
   user: UserResponse | null;
   token: string | null;
+  authLoading: boolean;
   toasts: ToastItem[];
   cmdkOpen: boolean;
   authOpen: boolean;
-  runs: SandboxRun[];
-  findings: SandboxFinding[];
-  repos: SandboxRepo[];
   objectives: string[];
   toggleTheme: () => void;
   setTheme: (next: ThemeMode) => void;
   toggleMotion: () => void;
   setApiUrl: (next: string) => void;
-  setDataMode: (next: DataMode) => void;
   refreshBackendStatus: () => Promise<boolean>;
   showToast: (message: string) => void;
   openCmdk: () => void;
@@ -75,13 +61,9 @@ export interface AppContextValue {
   loginWithApi: (credentials: UserLogin) => Promise<UserResponse>;
   signupWithApi: (payload: UserSignup) => Promise<UserResponse>;
   logout: () => void;
-  addRun: (run: SandboxRun) => void;
   addObjective: (objective: string) => void;
   removeObjective: (index: number) => void;
   setObjectives: (next: string[]) => void;
-  updateFindingStatusLocal: (findingId: string, nextStatus: FindingStatus) => void;
-  updateRepoLocal: (repoId: string, patch: Partial<SandboxRepo>) => void;
-  resetDemoState: () => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -115,21 +97,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>('light');
   const [motion, setMotionState] = useState<MotionMode>('running');
   const [apiUrl, setApiUrlState] = useState<string>('http://localhost:8000');
-  const [dataMode, setDataModeState] = useState<DataMode>('sandbox');
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [backendHealth, setBackendHealth] = useState<HealthResponse | null>(null);
   const [liveFindingsCount, setLiveFindingsCount] = useState<number | null>(null);
   const [user, setUser] = useState<UserResponse | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
   const [authOpen, setAuthOpen] = useState<boolean>(false);
-
-  const [runs, setRuns] = useState<SandboxRun[]>(() => INITIAL_SANDBOX_RUNS.map((r) => ({ ...r })));
-  const [findings, setFindings] = useState<SandboxFinding[]>(() =>
-    INITIAL_SANDBOX_FINDINGS.map((f) => ({ ...f })),
-  );
-  const [repos, setRepos] = useState<SandboxRepo[]>(() => INITIAL_SANDBOX_REPOS.map((r) => ({ ...r })));
-  const [objectives, setObjectivesState] = useState<string[]>(() => [...INITIAL_OBJECTIVES]);
+  const [objectives, setObjectivesState] = useState<string[]>([]);
 
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -153,39 +130,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const syncLiveFindingsCount = useCallback(async (targetUrl: string) => {
     try {
-      const list = await listFindings(undefined, targetUrl);
+      const list = await listFindings({ skipCache: true }, targetUrl);
       setLiveFindingsCount(Array.isArray(list) ? list.length : 0);
     } catch {
       // Keep prior count when findings fetch fails
     }
   }, []);
 
-  const probeBackend = useCallback(
-    async (targetUrl: string): Promise<boolean> => {
-      try {
-        await getHealth(targetUrl);
-        setBackendOnline(true);
-        return true;
-      } catch {
-        setBackendOnline(false);
-        return false;
-      }
-    },
-    [],
-  );
+  const probeBackend = useCallback(async (targetUrl: string): Promise<boolean> => {
+    try {
+      const health = await getHealth(targetUrl);
+      setBackendOnline(true);
+      setBackendHealth(health);
+      return true;
+    } catch {
+      setBackendOnline(false);
+      setBackendHealth(null);
+      return false;
+    }
+  }, []);
 
   const refreshBackendStatus = useCallback(async (): Promise<boolean> => {
     const ok = await probeBackend(apiUrl);
-    if (ok) {
+    if (ok && (token || getStoredToken())) {
       void syncLiveFindingsCount(apiUrl);
     }
     return ok;
-  }, [apiUrl, probeBackend, syncLiveFindingsCount]);
+  }, [apiUrl, probeBackend, syncLiveFindingsCount, token]);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setStoredToken(null);
+      setToken(null);
+      setUser(null);
+      setLiveFindingsCount(null);
+      clearApiCache();
+      showToast('Session expired — please sign in again');
+    };
+    window.addEventListener('agentswarm:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('agentswarm:unauthorized', onUnauthorized);
+  }, [showToast]);
 
   useEffect(() => {
     let initialTheme: ThemeMode = 'light';
     let initialMotion: MotionMode = 'running';
-    let savedMode: DataMode | null = null;
     try {
       const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
       if (savedTheme === 'dark' || savedTheme === 'light') {
@@ -199,10 +187,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } else if (document.documentElement.getAttribute('data-motion') === 'paused') {
         initialMotion = 'paused';
       }
-      const rawMode = window.localStorage.getItem(DATA_MODE_STORAGE_KEY);
-      if (rawMode === 'live' || rawMode === 'sandbox') {
-        savedMode = rawMode;
-      }
     } catch {
       // Ignore storage read errors
     }
@@ -211,51 +195,51 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setMotionState(initialMotion);
     syncThemeToDom(initialTheme);
     syncMotionToDom(initialMotion);
-    if (savedMode) {
-      setDataModeState(savedMode);
-    }
 
     const resolvedUrl = resolveApiBaseUrl();
     setApiUrlState(resolvedUrl);
+
+    let cancelled = false;
+
+    void getHealth(resolvedUrl)
+      .then((health) => {
+        if (cancelled) return;
+        setBackendOnline(true);
+        setBackendHealth(health);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBackendOnline(false);
+        setBackendHealth(null);
+      });
 
     const storedToken = getStoredToken();
     if (storedToken) {
       setToken(storedToken);
       getMe(resolvedUrl)
         .then((me) => {
+          if (cancelled) return;
           setUser(me);
+          void syncLiveFindingsCount(resolvedUrl);
         })
         .catch(() => {
-          // Keep stored token inactive if backend unreachable or expired
+          if (cancelled) return;
+          setStoredToken(null);
+          setToken(null);
+          setUser(null);
+          setLiveFindingsCount(null);
+        })
+        .finally(() => {
+          if (!cancelled) setAuthLoading(false);
         });
+    } else {
+      setAuthLoading(false);
     }
-
-    let cancelled = false;
-    void getHealth(resolvedUrl)
-      .then(() => {
-        if (cancelled) return;
-        setBackendOnline(true);
-        if (savedMode !== 'sandbox') {
-          setDataModeState('live');
-        }
-        return listFindings(undefined, resolvedUrl)
-          .then((list) => {
-            if (!cancelled) setLiveFindingsCount(Array.isArray(list) ? list.length : 0);
-          })
-          .catch(() => {});
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setBackendOnline(false);
-        if (!savedMode) {
-          setDataModeState('sandbox');
-        }
-      });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [syncLiveFindingsCount]);
 
   const setTheme = useCallback((next: ThemeMode) => {
     const clean: ThemeMode = next === 'dark' ? 'dark' : 'light';
@@ -288,26 +272,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setApiUrlState(targetUrl);
       clearApiCache();
       void probeBackend(targetUrl).then((ok) => {
-        if (ok) void syncLiveFindingsCount(targetUrl);
+        if (ok && getStoredToken()) void syncLiveFindingsCount(targetUrl);
       });
     },
     [probeBackend, syncLiveFindingsCount],
-  );
-
-  const setDataMode = useCallback(
-    (next: DataMode) => {
-      setDataModeState(next);
-      try {
-        window.localStorage.setItem(DATA_MODE_STORAGE_KEY, next);
-      } catch {
-        // Ignore storage errors
-      }
-      clearApiCache();
-      if (next === 'live') {
-        void syncLiveFindingsCount(apiUrl);
-      }
-    },
-    [apiUrl, syncLiveFindingsCount],
   );
 
   const openCmdk = useCallback(() => setCmdkOpen(true), []);
@@ -318,37 +286,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loginWithApi = useCallback(
     async (credentials: UserLogin): Promise<UserResponse> => {
       const res = await apiLogin(credentials, apiUrl);
+      clearApiCache();
       setStoredToken(res.access_token);
       setToken(res.access_token);
       setUser(res.user);
-      setDataModeState('live');
+      void syncLiveFindingsCount(apiUrl);
       return res.user;
     },
-    [apiUrl],
+    [apiUrl, syncLiveFindingsCount],
   );
 
   const signupWithApi = useCallback(
     async (payload: UserSignup): Promise<UserResponse> => {
       const res = await apiSignup(payload, apiUrl);
+      clearApiCache();
       setStoredToken(res.access_token);
       setToken(res.access_token);
       setUser(res.user);
-      setDataModeState('live');
+      void syncLiveFindingsCount(apiUrl);
       return res.user;
     },
-    [apiUrl],
+    [apiUrl, syncLiveFindingsCount],
   );
 
   const logout = useCallback(() => {
+    clearApiCache();
     setStoredToken(null);
     setToken(null);
     setUser(null);
+    setLiveFindingsCount(null);
     showToast('Signed out of AgentSwarm');
   }, [showToast]);
-
-  const addRun = useCallback((run: SandboxRun) => {
-    setRuns((prev) => [run, ...prev.filter((item) => item.id !== run.id)]);
-  }, []);
 
   const addObjective = useCallback((objective: string) => {
     const trimmed = objective.trim();
@@ -364,48 +332,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setObjectivesState([...next]);
   }, []);
 
-  const updateFindingStatusLocal = useCallback((findingId: string, nextStatus: FindingStatus) => {
-    setFindings((prev) =>
-      prev.map((item) => (item.id === findingId ? { ...item, status: nextStatus } : item)),
-    );
-  }, []);
-
-  const updateRepoLocal = useCallback((repoId: string, patch: Partial<SandboxRepo>) => {
-    setRepos((prev) =>
-      prev.map((repo) => (repo.id === repoId ? { ...repo, ...patch } : repo)),
-    );
-  }, []);
-
-  const resetDemoState = useCallback(() => {
-    setRuns(INITIAL_SANDBOX_RUNS.map((r) => ({ ...r })));
-    setFindings(INITIAL_SANDBOX_FINDINGS.map((f) => ({ ...f })));
-    setRepos(INITIAL_SANDBOX_REPOS.map((r) => ({ ...r })));
-    setObjectivesState([...INITIAL_OBJECTIVES]);
-    showToast('Demo state restored');
-  }, [showToast]);
-
   const value = useMemo<AppContextValue>(
     () => ({
       theme,
       motion,
       apiUrl,
-      dataMode,
       backendOnline,
+      backendHealth,
       liveFindingsCount,
       user,
       token,
+      authLoading,
       toasts,
       cmdkOpen,
       authOpen,
-      runs,
-      findings,
-      repos,
       objectives,
       toggleTheme,
       setTheme,
       toggleMotion,
       setApiUrl,
-      setDataMode,
       refreshBackendStatus,
       showToast,
       openCmdk,
@@ -415,35 +360,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       loginWithApi,
       signupWithApi,
       logout,
-      addRun,
       addObjective,
       removeObjective,
       setObjectives,
-      updateFindingStatusLocal,
-      updateRepoLocal,
-      resetDemoState,
     }),
     [
       theme,
       motion,
       apiUrl,
-      dataMode,
       backendOnline,
+      backendHealth,
       liveFindingsCount,
       user,
       token,
+      authLoading,
       toasts,
       cmdkOpen,
       authOpen,
-      runs,
-      findings,
-      repos,
       objectives,
       toggleTheme,
       setTheme,
       toggleMotion,
       setApiUrl,
-      setDataMode,
       refreshBackendStatus,
       showToast,
       openCmdk,
@@ -453,13 +391,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       loginWithApi,
       signupWithApi,
       logout,
-      addRun,
       addObjective,
       removeObjective,
       setObjectives,
-      updateFindingStatusLocal,
-      updateRepoLocal,
-      resetDemoState,
     ],
   );
 

@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useApp } from '@/components/AppProvider';
-import { retrieveRepositoryCode } from '@/lib/api';
+import { listRepositories, retrieveRepositoryCode } from '@/lib/api';
 import { PIPELINE_AGENTS, queryRagCorpus, type PipelineAgentContract } from '@/lib/demo-data';
 import type { ChunkType } from '@/lib/types';
 
@@ -39,7 +39,7 @@ function buildFallbackState(rawQuery: string): {
 }
 
 export function PipelineAndRag() {
-  const { dataMode, repos, apiUrl } = useApp();
+  const { backendOnline, apiUrl, user } = useApp();
 
   const [activeAgentKey, setActiveAgentKey] = useState<PipelineAgentContract['key']>('planner');
 
@@ -55,19 +55,26 @@ export function PipelineAndRag() {
     const trimmed = rawQuery.trim();
     const fallback = buildFallbackState(trimmed || RAG_PRESETS[0]);
 
-    if (dataMode !== 'live') {
+    if (!backendOnline || !user) {
       setRagState(fallback);
       return;
     }
 
-    const repoId = repos[0]?.id || 'repo_acme';
     setRagLoading(true);
     try {
+      const repoList = await listRepositories(undefined, apiUrl);
+      const indexedRepo = repoList.find((r) => r.index_summary?.indexed);
+      if (!indexedRepo) {
+        setRagState(fallback);
+        return;
+      }
+
       const chunks = await retrieveRepositoryCode(
-        repoId,
+        indexedRepo.id,
         {
           query: trimmed || RAG_PRESETS[0],
           top_k: 2,
+          use_graph_expansion: true,
         },
         apiUrl,
       );
@@ -76,9 +83,10 @@ export function PipelineAndRag() {
         const top = chunks[0];
         const matched =
           top.matched_terms.length > 0 ? ` · terms: ${top.matched_terms.join(', ')}` : '';
+        const hops = top.graph_hops ? ` · ${top.graph_hops}-hop graph` : '';
         setRagState({
-          decision: `Matched ${top.file_path}:${top.start_line}-${top.end_line} (score ${top.score.toFixed(2)})${matched}`,
-          method: `Live pgvector + lexical · ${repoId}`,
+          decision: `Matched ${top.file_path}:${top.start_line}-${top.end_line} (score ${top.score.toFixed(2)})${hops}${matched}`,
+          method: `Live pgvector + lexical + CodeGraph · ${indexedRepo.id}`,
           results: chunks.slice(0, 2).map((chunk) => ({
             key: chunk.chunk_id,
             header: `${chunk.file_path}:${chunk.start_line}-${chunk.end_line}`,

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useApp } from '@/components/AppProvider';
 import {
   ApiError,
+  deleteTestRun,
   listFindings,
   listRepositories,
   listTestRuns,
@@ -12,7 +13,6 @@ import {
 import type {
   FindingResponse,
   RepositoryResponse,
-  SandboxRun,
   TaskResultSummary,
   TaskStepSummary,
   TestRunResponse,
@@ -25,17 +25,6 @@ function statusBadgeClass(status: string): string {
   if (s === 'healed') return 'badge-heal';
   if (s === 'failed' || s === 'blocked') return 'badge-err';
   return 'badge-warn';
-}
-
-function mapLiveRunToRow(run: TestRunResponse): SandboxRun {
-  return {
-    id: run.id,
-    url: run.target_url,
-    status: run.status,
-    personas: run.personas_count,
-    healed: run.healed_count,
-    provider: run.model_name || run.provider || 'deterministic',
-  };
 }
 
 function deriveTaskResults(run: TestRunResponse): TaskResultSummary[] {
@@ -94,13 +83,14 @@ function deriveStepsTotals(run: TestRunResponse, tasks: TaskResultSummary[]) {
 }
 
 export default function ConsoleOverviewPage() {
-  const { dataMode, backendOnline, apiUrl, runs, findings, repos, showToast } = useApp();
+  const { apiUrl, refreshBackendStatus, showToast } = useApp();
 
-  const [liveRuns, setLiveRuns] = useState<TestRunResponse[] | null>(null);
-  const [liveFindings, setLiveFindings] = useState<FindingResponse[] | null>(null);
-  const [liveRepos, setLiveRepos] = useState<RepositoryResponse[] | null>(null);
-  const [loadingLive, setLoadingLive] = useState<boolean>(false);
-  const [liveFallback, setLiveFallback] = useState<boolean>(false);
+  const [liveRuns, setLiveRuns] = useState<TestRunResponse[]>([]);
+  const [liveFindings, setLiveFindings] = useState<FindingResponse[]>([]);
+  const [liveRepos, setLiveRepos] = useState<RepositoryResponse[]>([]);
+  const [loadingLive, setLoadingLive] = useState<boolean>(true);
+  const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string>('');
 
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [taskFilter, setTaskFilter] = useState<'all' | 'passed' | 'failed'>('all');
@@ -109,16 +99,8 @@ export default function ConsoleOverviewPage() {
 
   const fetchLiveOverview = useCallback(
     async (notifyOnError = false) => {
-      if (dataMode !== 'live') {
-        setLiveRuns(null);
-        setLiveFindings(null);
-        setLiveRepos(null);
-        setLiveFallback(false);
-        setLoadingLive(false);
-        return;
-      }
       setLoadingLive(true);
-      setLiveFallback(false);
+      setErrorMsg('');
       try {
         const [fetchedRuns, fetchedFindings, fetchedRepos] = await Promise.all([
           listTestRuns({ skipCache: true }, apiUrl),
@@ -128,58 +110,61 @@ export default function ConsoleOverviewPage() {
         setLiveRuns(fetchedRuns);
         setLiveFindings(fetchedFindings);
         setLiveRepos(fetchedRepos);
-        setLiveFallback(false);
         setSelectedRunId((prev) =>
           prev && fetchedRuns.some((r) => r.id === prev) ? prev : (fetchedRuns[0]?.id ?? ''),
         );
       } catch (err) {
-        setLiveRuns(null);
-        setLiveFindings(null);
-        setLiveRepos(null);
-        setLiveFallback(true);
+        setLiveRuns([]);
+        setLiveFindings([]);
+        setLiveRepos([]);
+        const msg =
+          err instanceof ApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : 'FastAPI backend unreachable';
+        setErrorMsg(msg);
         if (notifyOnError) {
-          const msg =
-            err instanceof ApiError
-              ? err.detail
-              : err instanceof Error
-                ? err.message
-                : 'FastAPI unreachable';
           showToast(`Live API unavailable (${msg})`);
         }
       } finally {
         setLoadingLive(false);
       }
     },
-    [apiUrl, dataMode, showToast],
+    [apiUrl, showToast],
   );
 
   useEffect(() => {
-    void fetchLiveOverview(true);
+    void fetchLiveOverview(false);
   }, [fetchLiveOverview]);
 
-  const isProbingBackend = backendOnline === null && dataMode !== 'live';
-  const useLivePayload = dataMode === 'live' && !liveFallback;
-
-  const displayRuns = useMemo<SandboxRun[]>(() => {
-    if (isProbingBackend) return [];
-    if (useLivePayload) {
-      return (liveRuns ?? []).map(mapLiveRunToRow);
-    }
-    return runs;
-  }, [isProbingBackend, liveRuns, runs, useLivePayload]);
-
-  const liveRunById = useMemo(() => {
-    const map = new Map<string, TestRunResponse>();
-    for (const r of liveRuns ?? []) {
-      map.set(r.id, r);
-    }
-    return map;
-  }, [liveRuns]);
+  const handleDeleteRun = useCallback(
+    async (runId: string) => {
+      if (deletingRunId) return;
+      setDeletingRunId(runId);
+      try {
+        await deleteTestRun(runId, apiUrl);
+        setLiveRuns((prev) => {
+          const next = prev.filter((r) => r.id !== runId);
+          setSelectedRunId((cur) => (cur === runId ? (next[0]?.id ?? '') : cur));
+          return next;
+        });
+        setLiveFindings((prev) => prev.filter((f) => f.test_run_id !== runId));
+        void refreshBackendStatus();
+        showToast(`Deleted run ${runId} and its screenshots`);
+      } catch (err) {
+        showToast(err instanceof ApiError ? err.detail : 'Failed to delete run');
+      } finally {
+        setDeletingRunId(null);
+      }
+    },
+    [apiUrl, deletingRunId, refreshBackendStatus, showToast],
+  );
 
   const selectedLiveRun = useMemo<TestRunResponse | null>(() => {
-    if (!useLivePayload || !liveRuns || liveRuns.length === 0) return null;
+    if (liveRuns.length === 0) return null;
     return liveRuns.find((r) => r.id === selectedRunId) ?? liveRuns[0];
-  }, [liveRuns, selectedRunId, useLivePayload]);
+  }, [liveRuns, selectedRunId]);
 
   const selectedTasks = useMemo<TaskResultSummary[]>(() => {
     if (!selectedLiveRun) return [];
@@ -209,60 +194,60 @@ export default function ConsoleOverviewPage() {
   }, [selectedTasks, taskFilter]);
 
   const failedFindingsForSelectedRun = useMemo(() => {
-    if (!selectedLiveRun || !liveFindings) return [];
+    if (!selectedLiveRun) return [];
     return liveFindings.filter((f) => f.test_run_id === selectedLiveRun.id);
   }, [liveFindings, selectedLiveRun]);
 
-  const healedFindingsCount = useMemo(() => {
-    if (isProbingBackend) return 0;
-    if (useLivePayload) {
-      return (liveFindings ?? []).filter((f) => f.status === 'healed').length;
-    }
-    return findings.filter((f) => f.status === 'healed').length;
-  }, [findings, isProbingBackend, liveFindings, useLivePayload]);
+  const healedFindingsCount = useMemo(
+    () => liveFindings.filter((f) => f.status === 'healed').length,
+    [liveFindings],
+  );
 
-  const openFindingsCount = useMemo(() => {
-    if (isProbingBackend) return 0;
-    if (useLivePayload) {
-      return (liveFindings ?? []).filter((f) => f.status === 'open').length;
-    }
-    return findings.filter((f) => f.status === 'open').length;
-  }, [findings, isProbingBackend, liveFindings, useLivePayload]);
+  const openFindingsCount = useMemo(
+    () => liveFindings.filter((f) => f.status === 'open').length,
+    [liveFindings],
+  );
 
-  const repoCount = isProbingBackend
-    ? 0
-    : useLivePayload
-      ? (liveRepos ?? []).length
-      : repos.length;
+  const { totalChunks, totalGraphNodes, totalGraphEdges } = useMemo(() => {
+    let chunks = 0;
+    let nodes = 0;
+    let edges = 0;
+    for (const r of liveRepos) {
+      chunks += r.index_summary?.total_chunks ?? 0;
+      nodes += r.index_summary?.graph_nodes_count ?? 0;
+      edges += r.index_summary?.graph_edges_count ?? 0;
+    }
+    return { totalChunks: chunks, totalGraphNodes: nodes, totalGraphEdges: edges };
+  }, [liveRepos]);
 
   const { totalRuns, passedCount, healedCount, failedCount } = useMemo(() => {
     let passed = 0;
     let healed = 0;
     let failed = 0;
-    for (const r of displayRuns) {
+    for (const r of liveRuns) {
       if (r.status === 'passed') passed += 1;
       else if (r.status === 'healed') healed += 1;
       else if (r.status === 'failed') failed += 1;
     }
     return {
-      totalRuns: displayRuns.length,
+      totalRuns: liveRuns.length,
       passedCount: passed,
       healedCount: healed,
       failedCount: failed,
     };
-  }, [displayRuns]);
+  }, [liveRuns]);
 
   const filteredRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return displayRuns.filter((run) => {
+    return liveRuns.filter((run) => {
       const matchesQuery =
         !q ||
         run.id.toLowerCase().includes(q) ||
-        run.url.toLowerCase().includes(q);
+        run.target_url.toLowerCase().includes(q);
       const matchesStatus = statusFilter === 'all' || run.status === statusFilter;
       return matchesQuery && matchesStatus;
     });
-  }, [displayRuns, searchQuery, statusFilter]);
+  }, [liveRuns, searchQuery, statusFilter]);
 
   const denom = Math.max(1, totalRuns);
   const breakdownSegments = [
@@ -277,18 +262,35 @@ export default function ConsoleOverviewPage() {
 
   return (
     <section className="app-section" aria-label="Console overview">
+      {errorMsg ? (
+        <div
+          className="panel"
+          style={{
+            borderColor: 'rgba(220, 38, 38, 0.35)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }}
+        >
+          <span style={{ fontSize: '13px', color: 'var(--err)' }}>{errorMsg}</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => void fetchLiveOverview(true)}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
       <div className="kpi-grid">
         <div className="panel">
           <div style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>Recorded Runs</div>
           <div className="kpi-value num">{totalRuns}</div>
           <div className="kpi-foot">
-            <span>
-              {isProbingBackend
-                ? 'Connecting to backend…'
-                : useLivePayload
-                  ? 'Live FastAPI store'
-                  : 'Sandbox session'}
-            </span>
+            <span>{loadingLive ? 'Syncing…' : 'Live FastAPI store'}</span>
           </div>
         </div>
 
@@ -312,9 +314,13 @@ export default function ConsoleOverviewPage() {
           <div style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
             Indexed Repositories
           </div>
-          <div className="kpi-value num">{repoCount}</div>
+          <div className="kpi-value num">{liveRepos.length}</div>
           <div className="kpi-foot">
-            <span>pgvector chunks synced</span>
+            <span>
+              {totalChunks > 0 || totalGraphNodes > 0
+                ? `${totalChunks} chunks · ${totalGraphNodes} nodes / ${totalGraphEdges} edges`
+                : 'Connect a repo in Repositories & Graph RAG'}
+            </span>
           </div>
         </div>
       </div>
@@ -336,26 +342,18 @@ export default function ConsoleOverviewPage() {
               </p>
             </div>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-              <span className={`badge ${useLivePayload ? 'badge-ok' : 'badge-brand'}`}>
-                {isProbingBackend
-                  ? 'Checking…'
-                  : loadingLive
-                    ? 'Syncing…'
-                    : useLivePayload
-                      ? 'Live API'
-                      : 'Sandbox state'}
+              <span className={`badge ${errorMsg ? 'badge-err' : loadingLive ? 'badge-brand' : 'badge-ok'}`}>
+                {errorMsg ? 'Offline' : loadingLive ? 'Syncing…' : 'Live API'}
               </span>
-              {useLivePayload ? (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ height: '28px', fontSize: '12px' }}
-                  onClick={() => void fetchLiveOverview(true)}
-                  disabled={loadingLive}
-                >
-                  Refresh
-                </button>
-              ) : null}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ height: '28px', fontSize: '12px' }}
+                onClick={() => void fetchLiveOverview(true)}
+                disabled={loadingLive}
+              >
+                Refresh
+              </button>
             </div>
           </div>
 
@@ -418,8 +416,8 @@ export default function ConsoleOverviewPage() {
               >
                 {selectedLiveRun
                   ? `${selectedLiveRun.id} · ${selectedLiveRun.target_url}`
-                  : isProbingBackend
-                    ? 'Checking FastAPI backend…'
+                  : loadingLive
+                    ? 'Loading runs…'
                     : 'No live run selected yet'}
               </p>
             </div>
@@ -472,7 +470,7 @@ export default function ConsoleOverviewPage() {
                 </span>
                 <span>
                   Model:{' '}
-                  <code translate="no">{selectedLiveRun.model_name || selectedLiveRun.provider}</code>
+                  <code translate="no">{selectedLiveRun.model_name || selectedLiveRun.provider || '—'}</code>
                 </span>
               </div>
 
@@ -513,12 +511,21 @@ export default function ConsoleOverviewPage() {
                 >
                   View Findings ({selectedLiveRun.failures_count})
                 </Link>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  style={{ height: '30px', fontSize: '12px' }}
+                  disabled={deletingRunId === selectedLiveRun.id}
+                  onClick={() => void handleDeleteRun(selectedLiveRun.id)}
+                >
+                  {deletingRunId === selectedLiveRun.id ? 'Deleting…' : 'Delete Run'}
+                </button>
               </div>
             </>
           ) : (
             <div className="info-box" style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
-              {isProbingBackend
-                ? 'Waiting for live backend health check…'
+              {loadingLive
+                ? 'Fetching live test runs from backend…'
                 : 'Launch a live Swarm Run to see PlannerSupervisor summary, pass/fail task breakdown, coverage, and real defects here.'}
             </div>
           )}
@@ -765,29 +772,24 @@ export default function ConsoleOverviewPage() {
                     colSpan={8}
                     style={{ color: 'var(--ink-2)', textAlign: 'center', padding: '18px' }}
                   >
-                    {isProbingBackend
-                      ? 'Checking backend connection…'
-                      : useLivePayload
-                        ? 'No live runs recorded yet — launch a Swarm Run to see real test results.'
-                        : 'No matching runs.'}
+                    {loadingLive
+                      ? 'Loading live runs…'
+                      : 'No live runs recorded yet — launch a Swarm Run to see real test results.'}
                   </td>
                 </tr>
               ) : (
                 filteredRuns.map((run) => {
-                  const fullRun = liveRunById.get(run.id);
-                  const rowTasks = fullRun ? deriveTaskResults(fullRun) : [];
-                  const rowSteps = fullRun ? deriveStepsTotals(fullRun, rowTasks) : null;
-                  const rowTested = fullRun?.coverage_summary?.total_tested ?? null;
-                  const rowDisc = fullRun?.coverage_summary?.total_discovered ?? null;
+                  const rowTasks = deriveTaskResults(run);
+                  const rowSteps = deriveStepsTotals(run, rowTasks);
+                  const rowTested = run.coverage_summary?.total_tested ?? null;
+                  const rowDisc = run.coverage_summary?.total_discovered ?? null;
                   const isSelected = selectedLiveRun?.id === run.id;
                   return (
                     <tr
                       key={run.id}
-                      onClick={() => {
-                        if (fullRun) setSelectedRunId(run.id);
-                      }}
+                      onClick={() => setSelectedRunId(run.id)}
                       style={{
-                        cursor: fullRun ? 'pointer' : 'default',
+                        cursor: 'pointer',
                         background: isSelected ? 'var(--bg-soft, rgba(15, 118, 110, 0.06))' : undefined,
                       }}
                     >
@@ -795,7 +797,7 @@ export default function ConsoleOverviewPage() {
                         {run.id}
                       </td>
                       <td className="mono" translate="no">
-                        {run.url}
+                        {run.target_url}
                       </td>
                       <td>
                         <span className={`badge ${statusBadgeClass(run.status)}`}>
@@ -803,7 +805,7 @@ export default function ConsoleOverviewPage() {
                         </span>
                       </td>
                       <td className="num">
-                        {rowSteps ? `${rowSteps.passed} / ${rowSteps.failed}` : '—'}
+                        {`${rowSteps.passed} / ${rowSteps.failed}`}
                       </td>
                       <td className="num">
                         {rowTested !== null && rowDisc !== null && rowDisc > 0
@@ -811,20 +813,34 @@ export default function ConsoleOverviewPage() {
                           : '—'}
                       </td>
                       <td className="num">
-                        {fullRun ? `${fullRun.failures_count} (${fullRun.healed_count} healed)` : `${run.healed} healed`}
+                        {`${run.failures_count} (${run.healed_count} healed)`}
                       </td>
                       <td className="mono" translate="no">
-                        {run.provider}
+                        {run.model_name || run.provider || '—'}
                       </td>
                       <td>
-                        <Link
-                          href={`/app/trace?runId=${encodeURIComponent(run.id)}&url=${encodeURIComponent(run.url)}`}
-                          className="btn btn-secondary"
-                          style={{ height: '28px', fontSize: '12px' }}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          Inspect
-                        </Link>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'nowrap' }}>
+                          <Link
+                            href={`/app/trace?runId=${encodeURIComponent(run.id)}&url=${encodeURIComponent(run.target_url)}`}
+                            className="btn btn-secondary"
+                            style={{ height: '28px', fontSize: '12px' }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            Inspect
+                          </Link>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ height: '28px', fontSize: '12px', color: 'var(--err)' }}
+                            disabled={deletingRunId === run.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteRun(run.id);
+                            }}
+                          >
+                            {deletingRunId === run.id ? '…' : 'Delete'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

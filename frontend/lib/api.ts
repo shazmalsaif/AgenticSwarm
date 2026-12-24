@@ -1,5 +1,6 @@
 import { API_ROUTES } from './demo-data';
 import type {
+  CodeAwareDiagnosis,
   CodeRetrieveRequest,
   CreatePullRequestRequest,
   FindingCategory,
@@ -20,10 +21,12 @@ import type {
   QuickHealRequest,
   QuickHealResponse,
   RepositoryConnectRequest,
+  RepositoryDiagnoseRequest,
   RepositoryIndexRequest,
   RepositoryResponse,
   RepositoryUpdateRequest,
   RetrievedCodeChunk,
+  StorageUsageResponse,
   StreamStateResponse,
   TestRunCreateRequest,
   TestRunResponse,
@@ -37,7 +40,7 @@ import type {
 
 export const API_URL_STORAGE_KEY = 'agentswarm-api-url';
 export const TOKEN_STORAGE_KEY = 'agentswarm_token';
-export const RENDER_API_URL = 'https://agenticswarm.onrender.com';
+export const DEFAULT_PROD_API_URL = 'https://api.shazamalsaif.dev';
 
 export class ApiError extends Error {
   status: number;
@@ -116,7 +119,7 @@ export function resolveApiBaseUrl(overrideUrl?: string | null): string {
   if (typeof window !== 'undefined') {
     const host = window.location?.hostname || '';
     const isLocal = !host || host === 'localhost' || host === '127.0.0.1';
-    return isLocal ? 'http://localhost:8000' : RENDER_API_URL;
+    return isLocal ? 'http://localhost:8000' : DEFAULT_PROD_API_URL;
   }
   return 'http://localhost:8000';
 }
@@ -262,6 +265,14 @@ async function requestJson<T>(
     }
 
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        typeof window !== 'undefined' &&
+        !normalizedPath.startsWith('/api/auth/login') &&
+        !normalizedPath.startsWith('/api/auth/signup')
+      ) {
+        window.dispatchEvent(new CustomEvent('agentswarm:unauthorized'));
+      }
       throw new ApiError(response.status, formatFastApiErrorDetail(parsed, response.status));
     }
 
@@ -480,15 +491,28 @@ export function stopTestRunStream(
   );
 }
 
+function appendAuthTokenParam(url: string): string {
+  const token = getStoredToken();
+  if (!token) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  if (url.includes('token=')) return url;
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
 export function getTestRunStreamUrl(streamId: string, baseUrlOverride?: string | null): string {
-  return `${resolveApiBaseUrl(baseUrlOverride)}${API_ROUTES.stream(streamId)}`;
+  const base = `${resolveApiBaseUrl(baseUrlOverride)}${API_ROUTES.stream(streamId)}`;
+  return appendAuthTokenParam(base);
 }
 
 export function resolveMediaUrl(path: string, baseUrlOverride?: string | null): string {
   if (!path) return path;
-  if (/^https?:\/\//i.test(path)) return path;
-  const normalized = path.startsWith('/') ? path : `/${path}`;
-  return `${resolveApiBaseUrl(baseUrlOverride)}${normalized}`;
+  const full = /^https?:\/\//i.test(path)
+    ? path
+    : `${resolveApiBaseUrl(baseUrlOverride)}${path.startsWith('/') ? path : `/${path}`}`;
+  if (full.includes('/api/test-runs/videos/') || full.includes('/api/test-runs/stream/')) {
+    return appendAuthTokenParam(full);
+  }
+  return full;
 }
 
 /* ---------------- Findings ---------------- */
@@ -638,6 +662,18 @@ export function retrieveRepositoryCode(
   );
 }
 
+export function diagnoseRepository(
+  repoId: string,
+  payload: RepositoryDiagnoseRequest,
+  baseUrlOverride?: string | null,
+): Promise<CodeAwareDiagnosis> {
+  return requestJson<CodeAwareDiagnosis>(
+    API_ROUTES.repositoryDiagnose(repoId),
+    { method: 'POST', body: JSON.stringify(payload) },
+    baseUrlOverride,
+  );
+}
+
 export function generatePrPreview(
   repoId: string,
   payload: PullRequestPreviewRequest,
@@ -660,4 +696,66 @@ export function createPullRequest(
     { method: 'POST', body: JSON.stringify(payload) },
     baseUrlOverride,
   );
+}
+
+/* ---------------- Storage & Media Cleanup ---------------- */
+
+export function getStorageUsage(baseUrlOverride?: string | null): Promise<StorageUsageResponse> {
+  return requestJson<StorageUsageResponse>(
+    API_ROUTES.storageUsage,
+    { method: 'GET', skipCache: true, cacheTtlMs: 0 },
+    baseUrlOverride,
+  );
+}
+
+export function purgeAllMedia(
+  baseUrlOverride?: string | null,
+): Promise<{
+  runs_cleaned: number;
+  findings_cleaned: number;
+  screenshots_removed: number;
+  videos_removed: number;
+  usage: StorageUsageResponse;
+}> {
+  clearApiCache(API_ROUTES.testRuns);
+  clearApiCache(API_ROUTES.findings);
+  return requestJson(API_ROUTES.storageMedia, { method: 'DELETE' }, baseUrlOverride);
+}
+
+export function deleteAllHistory(
+  baseUrlOverride?: string | null,
+): Promise<{
+  runs_deleted: number;
+  findings_deleted: number;
+  videos_removed: number;
+  usage: StorageUsageResponse;
+}> {
+  clearApiCache(API_ROUTES.testRuns);
+  clearApiCache(API_ROUTES.findings);
+  return requestJson(API_ROUTES.storageHistory, { method: 'DELETE' }, baseUrlOverride);
+}
+
+export function deleteRunMedia(
+  runId: string,
+  baseUrlOverride?: string | null,
+): Promise<{
+  test_run_id: string;
+  runs_cleaned: number;
+  screenshots_removed: number;
+  videos_removed: number;
+}> {
+  clearApiCache(API_ROUTES.testRuns);
+  return requestJson(API_ROUTES.testRunMedia(runId), { method: 'DELETE' }, baseUrlOverride);
+}
+
+export function deleteFindingMedia(
+  findingId: string,
+  baseUrlOverride?: string | null,
+): Promise<{
+  finding_id: string;
+  findings_cleaned: number;
+  screenshots_removed: number;
+}> {
+  clearApiCache(API_ROUTES.findings);
+  return requestJson(API_ROUTES.findingMedia(findingId), { method: 'DELETE' }, baseUrlOverride);
 }

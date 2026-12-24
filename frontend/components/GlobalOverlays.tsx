@@ -38,8 +38,8 @@ export function GlobalOverlays() {
   const [cmdSelected, setCmdSelected] = useState(0);
 
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
-  const [email, setEmail] = useState('demo@agentswarm.dev');
-  const [password, setPassword] = useState('password123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [authError, setAuthError] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -50,7 +50,7 @@ export function GlobalOverlays() {
       { id: 'run', label: 'Launch New Swarm Run', hint: '/app/run', action: () => router.push('/app/run') },
       { id: 'trace', label: 'Open Live Trace Studio', hint: '/app/trace', action: () => router.push('/app/trace') },
       { id: 'findings', label: 'Inspect Findings & Triage', hint: '/app/findings', action: () => router.push('/app/findings') },
-      { id: 'repos', label: 'Query Hybrid Code RAG', hint: '/app/repos', action: () => router.push('/app/repos') },
+      { id: 'repos', label: 'Query Hybrid & Graph Code RAG', hint: '/app/repos', action: () => router.push('/app/repos') },
       { id: 'agents', label: 'Agents & Locator Healing', hint: '/app/agents', action: () => router.push('/app/agents') },
       { id: 'settings', label: 'Backend & Guardrails Settings', hint: '/app/settings', action: () => router.push('/app/settings') },
       { id: 'home', label: 'Back to Marketing Website', hint: '/', action: () => router.push('/') },
@@ -309,8 +309,7 @@ export function GlobalOverlays() {
           </div>
 
           <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
-            Demo account seeded in <code translate="no">app/main.py</code>:{' '}
-            <code translate="no">demo@agentswarm.dev</code>.
+            Sign in with your AgentSwarm account or create one below.
           </p>
 
           {authMode === 'signup' ? (
@@ -339,6 +338,7 @@ export function GlobalOverlays() {
               spellCheck={false}
               className="input"
               aria-invalid={authError ? 'true' : undefined}
+              placeholder="you@company.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
             />
@@ -352,6 +352,7 @@ export function GlobalOverlays() {
               type="password"
               autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
               className="input"
+              placeholder="Enter password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />

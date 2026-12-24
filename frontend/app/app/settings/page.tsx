@@ -1,9 +1,22 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '@/components/AppProvider';
-import { ApiError, getHealth } from '@/lib/api';
-import type { DataMode, HealthResponse } from '@/lib/types';
+import {
+  ApiError,
+  deleteAllHistory,
+  getHealth,
+  getStorageUsage,
+  purgeAllMedia,
+} from '@/lib/api';
+import type { HealthResponse, StorageUsageResponse } from '@/lib/types';
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 const PR_GUARD_KEY = 'agentswarm-guard-pr-approval';
 const STRICT_RAG_KEY = 'agentswarm-guard-strict-rag';
@@ -13,15 +26,13 @@ export default function SettingsPage() {
     theme,
     motion,
     apiUrl,
-    dataMode,
     user,
     toggleTheme,
     toggleMotion,
     setApiUrl,
-    setDataMode,
     openAuth,
     logout,
-    resetDemoState,
+    refreshBackendStatus,
     showToast,
   } = useApp();
 
@@ -31,6 +42,9 @@ export default function SettingsPage() {
   const [strictRag, setStrictRag] = useState<boolean>(true);
 
   const [checkingHealth, setCheckingHealth] = useState<boolean>(false);
+  const [storageUsage, setStorageUsage] = useState<StorageUsageResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState<boolean>(false);
+  const [storageBusy, setStorageBusy] = useState<'media' | 'history' | null>(null);
   const [healthState, setHealthState] = useState<{
     ok: boolean;
     health?: HealthResponse;
@@ -41,6 +55,56 @@ export default function SettingsPage() {
   useEffect(() => {
     setUrlInput(apiUrl);
   }, [apiUrl]);
+
+  const loadStorageUsage = useCallback(async () => {
+    if (!user) return;
+    setStorageLoading(true);
+    try {
+      const stats = await getStorageUsage(apiUrl);
+      setStorageUsage(stats);
+    } catch {
+      // Keep prior stats if request fails
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [apiUrl, user]);
+
+  useEffect(() => {
+    void loadStorageUsage();
+  }, [loadStorageUsage]);
+
+  const handlePurgeMedia = async () => {
+    if (storageBusy) return;
+    setStorageBusy('media');
+    try {
+      const res = await purgeAllMedia(apiUrl);
+      setStorageUsage(res.usage);
+      showToast(
+        `Cleared ${res.screenshots_removed} screenshot(s) and ${res.videos_removed} video(s); reports preserved.`,
+      );
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to clear screenshots');
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const handleDeleteHistory = async () => {
+    if (storageBusy) return;
+    setStorageBusy('history');
+    try {
+      const res = await deleteAllHistory(apiUrl);
+      setStorageUsage(res.usage);
+      void refreshBackendStatus();
+      showToast(
+        `Deleted ${res.runs_deleted} run(s) and ${res.findings_deleted} finding(s).`,
+      );
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete history');
+    } finally {
+      setStorageBusy(null);
+    }
+  };
 
   useEffect(() => {
     try {
@@ -75,6 +139,12 @@ export default function SettingsPage() {
     showToast('Saved FastAPI endpoint & guardrails');
   };
 
+  const handleUseDefaultUrl = () => {
+    setUrlError('');
+    setApiUrl('');
+    showToast('Reset API endpoint to environment default');
+  };
+
   const handleCheckBackend = async () => {
     const targetUrl = urlInput.trim().replace(/\/+$/, '') || apiUrl;
     if (!/^https?:\/\/.+/.test(targetUrl)) {
@@ -95,7 +165,7 @@ export default function SettingsPage() {
       const msg =
         err instanceof ApiError
           ? err.detail
-          : 'Endpoint unreachable from browser (using Sandbox mode)';
+          : 'Endpoint unreachable from browser';
       setHealthState({
         ok: false,
         error: msg,
@@ -129,29 +199,9 @@ export default function SettingsPage() {
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               aria-invalid={urlError ? 'true' : undefined}
-              placeholder="https://agenticswarm.onrender.com"
+              placeholder="https://api.shazamalsaif.dev"
             />
             {urlError ? <span className="field-err">{urlError}</span> : null}
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="settings-data-mode">Workspace Data Source</label>
-            <select
-              id="settings-data-mode"
-              value={dataMode}
-              onChange={(e) => {
-                const next = e.target.value as DataMode;
-                setDataMode(next);
-                showToast(
-                  next === 'live'
-                    ? 'Switched to Live FastAPI Backend mode'
-                    : 'Switched to Demo Sandbox mode',
-                );
-              }}
-            >
-              <option value="sandbox">Demo Sandbox (Local State)</option>
-              <option value="live">Live FastAPI Backend</option>
-            </select>
           </div>
 
           <label className="check-row">
@@ -179,7 +229,7 @@ export default function SettingsPage() {
                 persistGuardrail(STRICT_RAG_KEY, next);
               }}
             />
-            Require Hybrid Code RAG match before HealingAgent patch
+            Require Hybrid + Graph Code RAG match before HealingAgent patch
           </label>
 
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px' }}>
@@ -190,12 +240,12 @@ export default function SettingsPage() {
               type="button"
               className="btn btn-secondary"
               disabled={checkingHealth}
-              onClick={handleCheckBackend}
+              onClick={() => void handleCheckBackend()}
             >
               {checkingHealth ? 'Checking…' : 'Check Backend Status'}
             </button>
-            <button type="button" className="btn btn-secondary" onClick={resetDemoState}>
-              Reset Demo State
+            <button type="button" className="btn btn-secondary" onClick={handleUseDefaultUrl}>
+              Use Default URL
             </button>
           </div>
 
@@ -244,11 +294,11 @@ export default function SettingsPage() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <span style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>Current Identity</span>
                 <span className={`badge ${user ? 'badge-ok' : ''}`}>
-                  {user ? 'Authenticated' : 'Sandbox Guest'}
+                  {user ? 'Authenticated' : 'Guest'}
                 </span>
               </div>
               <div className="mono" style={{ fontSize: '13px', color: 'var(--ink)' }} translate="no">
-                {user ? user.email : 'demo@agentswarm.dev (sandbox)'}
+                {user ? user.email : 'Not signed in'}
               </div>
               {user?.full_name ? (
                 <div style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>{user.full_name}</div>
@@ -264,6 +314,69 @@ export default function SettingsPage() {
                   Sign In
                 </button>
               )}
+            </div>
+          </div>
+
+          <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <h2 style={{ fontSize: '17px' }}>Storage &amp; History Management</h2>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ height: '28px', fontSize: '12px' }}
+                disabled={storageLoading}
+                onClick={() => void loadStorageUsage()}
+              >
+                {storageLoading ? 'Refreshing…' : 'Refresh Usage'}
+              </button>
+            </div>
+            <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+              Screenshots, DOM snapshots, and videos are automatically deleted after{' '}
+              <strong>{storageUsage?.media_ttl_hours ?? 12} hours</strong> to protect server disk space while preserving pass/fail reports and findings.
+            </p>
+            <div className="info-box" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px', fontSize: '12.5px' }}>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Test Runs:</span>{' '}
+                <strong className="num">{storageUsage?.runs_count ?? '—'}</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Findings:</span>{' '}
+                <strong className="num">{storageUsage?.findings_count ?? '—'}</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Screenshots:</span>{' '}
+                <strong className="num">{storageUsage?.screenshots_count ?? '—'}</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Videos:</span>{' '}
+                <strong className="num">{storageUsage?.videos_count ?? '—'}</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Media Size:</span>{' '}
+                <strong className="num">{storageUsage ? formatBytes(storageUsage.estimated_media_bytes) : '—'}</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--ink-2)' }}>Total Size:</span>{' '}
+                <strong className="num">{storageUsage ? formatBytes(storageUsage.estimated_total_bytes) : '—'}</strong>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={storageBusy !== null}
+                onClick={() => void handlePurgeMedia()}
+              >
+                {storageBusy === 'media' ? 'Clearing…' : 'Clear All Screenshots & DOM'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={storageBusy !== null}
+                onClick={() => void handleDeleteHistory()}
+              >
+                {storageBusy === 'history' ? 'Deleting…' : 'Delete All Run History'}
+              </button>
             </div>
           </div>
 

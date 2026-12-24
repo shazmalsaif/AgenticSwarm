@@ -1,47 +1,10 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '@/components/AppProvider';
 import { ApiError, getAvailableModels, healLocator } from '@/lib/api';
-import { DEFAULT_MODELS, PIPELINE_AGENTS } from '@/lib/demo-data';
+import { PIPELINE_AGENTS } from '@/lib/demo-data';
 import type { ModelOption, ModelsCatalogResponse, QuickHealResponse } from '@/lib/types';
-
-function buildFallbackHealOutput(
-  failedSelector: string,
-  accessibleName: string,
-  elementRole: string,
-) {
-  const role = elementRole.trim() || 'button';
-  const name = accessibleName.trim() || 'Complete Checkout';
-  const selector = failedSelector.trim() || '#checkout-button';
-  const primary = `getByRole(${JSON.stringify(role)}, { name: ${JSON.stringify(name)} })`;
-  return {
-    failed_selector: selector,
-    element_role: role,
-    accessible_name: name,
-    primary_healed_locator: primary,
-    locator_strategy: 'aria_role_and_accessible_name',
-    fallbacks: [
-      `getByText(${JSON.stringify(name)})`,
-      `[role=${JSON.stringify(role)}][aria-label=${JSON.stringify(name)}]`,
-    ],
-    playwright: {
-      framework: 'playwright',
-      healed_selector: primary,
-      code_snippet: `await page.${primary}.click();`,
-    },
-    cypress: {
-      framework: 'cypress',
-      healed_selector: `cy.contains(${JSON.stringify(role)}, ${JSON.stringify(name)})`,
-      code_snippet: `cy.contains(${JSON.stringify(role)}, ${JSON.stringify(name)}).click();`,
-    },
-    selenium: {
-      framework: 'selenium',
-      healed_selector: `//${role}[normalize-space(.)=${JSON.stringify(name)}]`,
-      code_snippet: `driver.find_element(By.XPATH, "//${role}[normalize-space(.)='${name}']").click()`,
-    },
-  };
-}
 
 function formatLiveHealOutput(res: QuickHealResponse) {
   return {
@@ -49,6 +12,7 @@ function formatLiveHealOutput(res: QuickHealResponse) {
     failed_selector: res.failed_selector,
     primary_healed_locator: res.primary_healed_locator,
     locator_strategy: res.locator_strategy,
+    confidence: res.confidence,
     rationale: res.rationale,
     target_test_file: res.target_test_file ?? null,
     suspected_source_file: res.suspected_source_file ?? null,
@@ -59,93 +23,75 @@ function formatLiveHealOutput(res: QuickHealResponse) {
 }
 
 export default function AgentsPage() {
-  const { dataMode, apiUrl, showToast } = useApp();
+  const { apiUrl, showToast } = useApp();
 
-  const [models, setModels] = useState<ModelOption[]>(DEFAULT_MODELS);
-  const [defaultModelLabel, setDefaultModelLabel] = useState<string>('google_genai / gemini-helium');
-  const [modelsLoading, setModelsLoading] = useState<boolean>(false);
-  const [modelsFallback, setModelsFallback] = useState<boolean>(false);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [defaultModelLabel, setDefaultModelLabel] = useState<string>('');
+  const [modelsLoading, setModelsLoading] = useState<boolean>(true);
+  const [modelsError, setModelsError] = useState<string>('');
 
-  const [failedSelector, setFailedSelector] = useState<string>('#checkout-button');
-  const [accessibleName, setAccessibleName] = useState<string>('Complete Checkout');
+  const [failedSelector, setFailedSelector] = useState<string>('');
+  const [accessibleName, setAccessibleName] = useState<string>('');
   const [elementRole, setElementRole] = useState<string>('button');
   const [healing, setHealing] = useState<boolean>(false);
-  const [healOutput, setHealOutput] = useState<string>(() =>
-    JSON.stringify(buildFallbackHealOutput('#checkout-button', 'Complete Checkout', 'button'), null, 2),
-  );
-  const [healSourceNote, setHealSourceNote] = useState<string>('Deterministic sandbox synthesis');
+  const [healError, setHealError] = useState<string>('');
+  const [healOutput, setHealOutput] = useState<string>('');
+
+  const loadModels = useCallback(async () => {
+    setModelsLoading(true);
+    setModelsError('');
+    try {
+      const catalog: ModelsCatalogResponse = await getAvailableModels(apiUrl);
+      setModels(Array.isArray(catalog.models) ? catalog.models : []);
+      if (catalog.default_provider && catalog.default_model) {
+        setDefaultModelLabel(`${catalog.default_provider} / ${catalog.default_model}`);
+      } else {
+        setDefaultModelLabel('');
+      }
+    } catch (err) {
+      setModels([]);
+      setDefaultModelLabel('');
+      setModelsError(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Unable to fetch model catalog from backend',
+      );
+    } finally {
+      setModelsLoading(false);
+    }
+  }, [apiUrl]);
 
   useEffect(() => {
-    if (dataMode !== 'live') {
-      setModels(DEFAULT_MODELS);
-      setDefaultModelLabel('google_genai / gemini-helium');
-      setModelsFallback(false);
-      setModelsLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    setModelsLoading(true);
-    setModelsFallback(false);
-
-    getAvailableModels(apiUrl)
-      .then((catalog: ModelsCatalogResponse) => {
-        if (cancelled) return;
-        if (Array.isArray(catalog.models) && catalog.models.length > 0) {
-          setModels(catalog.models);
-        }
-        if (catalog.default_provider && catalog.default_model) {
-          setDefaultModelLabel(`${catalog.default_provider} / ${catalog.default_model}`);
-        }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setModels(DEFAULT_MODELS);
-        setModelsFallback(true);
-      })
-      .finally(() => {
-        if (!cancelled) setModelsLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [dataMode, apiUrl]);
+    void loadModels();
+  }, [loadModels]);
 
   const handleSynthesize = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const sel = failedSelector.trim() || '#checkout-button';
-    const name = accessibleName.trim() || 'Complete Checkout';
-    const role = elementRole.trim() || 'button';
-
-    if (dataMode !== 'live') {
-      setHealOutput(JSON.stringify(buildFallbackHealOutput(sel, name, role), null, 2));
-      setHealSourceNote('Deterministic sandbox synthesis');
-      showToast('Synthesized resilient Playwright locator chain');
+    const sel = failedSelector.trim();
+    if (!sel) {
+      setHealError('Enter a failed selector to synthesize.');
       return;
     }
-
+    setHealError('');
     setHealing(true);
     try {
       const res = await healLocator(
         {
           failed_selector: sel,
-          accessible_name: name,
-          element_role: role,
+          accessible_name: accessibleName.trim() || null,
+          element_role: elementRole.trim() || null,
         },
         apiUrl,
       );
       setHealOutput(JSON.stringify(formatLiveHealOutput(res), null, 2));
-      setHealSourceNote('Live FastAPI /api/test-runs/heal-locator');
       showToast('Synthesized live healed locator');
     } catch (err) {
-      setHealOutput(JSON.stringify(buildFallbackHealOutput(sel, name, role), null, 2));
-      setHealSourceNote('Sandbox fallback synthesis');
-      showToast(
-        err instanceof ApiError
-          ? `${err.detail} · using fallback synthesis`
-          : 'Backend unreachable · using fallback synthesis',
-      );
+      setHealOutput('');
+      const msg = err instanceof ApiError ? err.detail : 'Failed to reach HealingAgent endpoint';
+      setHealError(msg);
+      showToast(msg);
     } finally {
       setHealing(false);
     }
@@ -168,10 +114,10 @@ export default function AgentsPage() {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                 <h2 style={{ fontSize: '16px' }}>{agent.title}</h2>
-                <span className="badge badge-ok">Ready</span>
+                <span className="badge badge-ok">Stage {agent.stepNumber}</span>
               </div>
               <div style={{ fontSize: '12px', color: 'var(--brand)', fontWeight: 500, marginTop: '4px' }}>
-                Stage {agent.stepNumber} · {agent.subtitle}
+                {agent.subtitle}
               </div>
               <p style={{ fontSize: '13px', color: 'var(--ink-2)', marginTop: '8px' }}>
                 {agent.summary}
@@ -206,45 +152,63 @@ export default function AgentsPage() {
           <div>
             <h2 style={{ fontSize: '16px' }}>LLM Provider &amp; Model Catalog</h2>
             <p style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
-              Active catalog from <code translate="no">GET /api/test-runs/models</code> with offline rule-engine fallback.
+              Live catalog from <code translate="no">GET /api/test-runs/models</code>.
             </p>
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-            {modelsLoading ? <span className="badge badge-brand">Refreshing models…</span> : null}
-            {modelsFallback ? (
-              <span className="badge badge-warn">Backend unreachable · Default catalog</span>
+            {modelsLoading ? <span className="badge badge-brand">Loading models…</span> : null}
+            {defaultModelLabel ? (
+              <span className="kbd-chip" translate="no">
+                default: {defaultModelLabel}
+              </span>
             ) : null}
-            <span className="kbd-chip" translate="no">
-              default: {defaultModelLabel}
-            </span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ height: '30px', fontSize: '12px' }}
+              disabled={modelsLoading}
+              onClick={() => void loadModels()}
+            >
+              Refresh
+            </button>
           </div>
         </div>
 
-        <div className="split-2">
-          {models.map((m) => (
-            <div
-              key={m.id}
-              className="info-box"
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '10px',
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 500, color: 'var(--ink)', fontSize: '13.5px' }}>{m.label}</div>
-                <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-3)', marginTop: '2px' }} translate="no">
-                  {m.provider} · {m.model_name}
+        {modelsError ? (
+          <div className="info-box" style={{ color: 'var(--err)', borderColor: 'rgba(220, 38, 38, 0.35)' }}>
+            {modelsError}
+          </div>
+        ) : !modelsLoading && models.length === 0 ? (
+          <div className="info-box" style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+            No models returned by the backend.
+          </div>
+        ) : (
+          <div className="split-2">
+            {models.map((m) => (
+              <div
+                key={m.id}
+                className="info-box"
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500, color: 'var(--ink)', fontSize: '13.5px' }}>{m.label}</div>
+                  <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-3)', marginTop: '2px' }} translate="no">
+                    {m.provider} · {m.model_name}
+                  </div>
                 </div>
+                <span className={`badge ${m.configured === false ? 'badge-warn' : 'badge-ok'}`}>
+                  {m.configured === false ? 'Unconfigured' : 'Available'}
+                </span>
               </div>
-              <span className={`badge ${m.configured === false ? 'badge-warn' : 'badge-ok'}`}>
-                {m.configured === false ? 'Unconfigured' : 'Available'}
-              </span>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -260,7 +224,7 @@ export default function AgentsPage() {
           <div>
             <h2 style={{ fontSize: '16px' }}>Standalone Quick Heal Tester</h2>
             <p style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
-              Preview the <code translate="no">QuickHealRequest</code> synthesis output for a broken selector.
+              Invoke the live <code translate="no">HealingAgent</code> endpoint for a broken selector.
             </p>
           </div>
           <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-3)' }} translate="no">
@@ -268,11 +232,7 @@ export default function AgentsPage() {
           </span>
         </div>
 
-        <form
-          onSubmit={handleSynthesize}
-          noValidate
-          className="quick-heal-grid"
-        >
+        <form onSubmit={handleSynthesize} noValidate className="quick-heal-grid">
           <div className="field-group">
             <label htmlFor="qh-selector">Failed selector</label>
             <input
@@ -288,7 +248,7 @@ export default function AgentsPage() {
           </div>
 
           <div className="field-group">
-            <label htmlFor="qh-name">Accessible name</label>
+            <label htmlFor="qh-name">Accessible name (optional)</label>
             <input
               id="qh-name"
               type="text"
@@ -301,7 +261,7 @@ export default function AgentsPage() {
           </div>
 
           <div className="field-group">
-            <label htmlFor="qh-role">Element role</label>
+            <label htmlFor="qh-role">Element role (optional)</label>
             <input
               id="qh-role"
               type="text"
@@ -319,25 +279,28 @@ export default function AgentsPage() {
           </button>
         </form>
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-          <span style={{ fontSize: '12px', color: 'var(--ink-3)' }}>Locator synthesis output</span>
-          <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-3)' }}>
-            {healSourceNote}
-          </span>
-        </div>
-
-        <pre
-          className="code-pre"
-          translate="no"
-          style={{
-            background: 'var(--code-bg)',
-            borderRadius: 'var(--r-sm)',
-            border: '1px solid var(--border)',
-            padding: '12px',
-          }}
-        >
-          {healOutput}
-        </pre>
+        {healError ? (
+          <div className="info-box" style={{ color: 'var(--err)', borderColor: 'rgba(220, 38, 38, 0.35)' }}>
+            {healError}
+          </div>
+        ) : healOutput ? (
+          <pre
+            className="code-pre"
+            translate="no"
+            style={{
+              background: 'var(--code-bg)',
+              borderRadius: 'var(--r-sm)',
+              border: '1px solid var(--border)',
+              padding: '12px',
+            }}
+          >
+            {healOutput}
+          </pre>
+        ) : (
+          <div className="info-box" style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
+            Enter a selector and click <strong>Synthesize Locator</strong> to call the live HealingAgent endpoint.
+          </div>
+        )}
       </div>
     </section>
   );

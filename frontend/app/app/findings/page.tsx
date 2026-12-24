@@ -5,7 +5,10 @@ import { useApp } from '@/components/AppProvider';
 import {
   ApiError,
   createPullRequest,
+  deleteFinding,
+  deleteFindingMedia,
   generatePrPreview,
+  getFinding,
   healFinding,
   listFindings,
   listRepositories,
@@ -17,33 +20,7 @@ import type {
   FindingSeverity,
   FindingStatus,
   PullRequestPreviewResponse,
-  SandboxFinding,
 } from '@/lib/types';
-
-interface NormalizedFinding {
-  id: string;
-  title: string;
-  category: FindingCategory;
-  severity: FindingSeverity;
-  status: FindingStatus;
-  nextAgent: string;
-  file: string;
-  verdict: string;
-  beforeLabel: string;
-  afterLabel: string;
-  delLine: string;
-  addLine: string;
-  failedSelector: string;
-  healedSelector: string;
-  repoId: string | null;
-  actionDescription: string | null;
-  domExcerpt: string | null;
-  screenshotB64: string | null;
-  evidenceHighlights: string[];
-  consoleErrors: string[];
-  networkFailures: string[];
-  isLive: boolean;
-}
 
 const STATUS_FILTERS: Array<{ value: 'all' | FindingStatus; label: string }> = [
   { value: 'all', label: 'All Statuses' },
@@ -83,36 +60,7 @@ function categoryBadgeClass(category: FindingCategory): string {
   return 'badge-err';
 }
 
-function normalizeSandboxFinding(item: SandboxFinding): NormalizedFinding {
-  const delClean = item.delLine.replace(/^-\s*/, '').trim();
-  const addClean = item.addLine.replace(/^\+\s*/, '').trim();
-  return {
-    id: item.id,
-    title: item.title,
-    category: item.category,
-    severity: item.severity,
-    status: item.status,
-    nextAgent: item.nextAgent,
-    file: item.file,
-    verdict: item.verdict,
-    beforeLabel: item.beforeLabel,
-    afterLabel: item.afterLabel,
-    delLine: item.delLine,
-    addLine: item.addLine,
-    failedSelector: delClean,
-    healedSelector: addClean,
-    repoId: null,
-    actionDescription: item.title,
-    domExcerpt: null,
-    screenshotB64: null,
-    evidenceHighlights: [],
-    consoleErrors: [],
-    networkFailures: [],
-    isLive: false,
-  };
-}
-
-function normalizeLiveFinding(item: FindingResponse): NormalizedFinding {
+function getPatchMeta(item: FindingResponse) {
   const patch = (item.healing_patch ?? {}) as Record<string, unknown>;
   const primaryLocator =
     typeof patch.primary_healed_locator === 'string'
@@ -127,20 +75,8 @@ function normalizeLiveFinding(item: FindingResponse): NormalizedFinding {
         ? `await page.${primaryLocator}.click();`
         : '';
 
-  const failedSel = item.failed_selector || '#broken-locator';
-  const healedSel = primaryLocator || 'getByRole("button", { name: "Continue" })';
-
   return {
-    id: item.id,
-    title: item.scenario_title || item.error_message || item.category,
-    category: item.category,
-    severity: item.severity,
-    status: item.status,
-    nextAgent: item.recommended_next_agent || (item.needs_healing ? 'HealingAgent' : 'TriageAgent'),
-    file: item.target_test_file || item.suspected_source_file || item.target_url,
-    verdict: item.verdict || item.root_cause_summary,
-    beforeLabel: item.failed_selector ? `${item.failed_selector} missing` : item.error_message.slice(0, 60),
-    afterLabel: primaryLocator || item.code_root_cause || 'Verified triage guard',
+    primaryLocator,
     delLine: item.failed_selector
       ? `- await page.locator(${JSON.stringify(item.failed_selector)}).click();`
       : `- // ${item.error_message}`,
@@ -149,115 +85,55 @@ function normalizeLiveFinding(item: FindingResponse): NormalizedFinding {
       : item.code_root_cause
         ? `+ // ${item.code_root_cause}`
         : `+ // Triaged by ${item.recommended_next_agent || 'AgentSwarm'}`,
-    failedSelector: failedSel,
-    healedSelector: healedSel,
-    repoId: item.repo_id ?? null,
-    actionDescription: item.action_description ?? item.scenario_title ?? null,
-    domExcerpt: item.dom_excerpt ?? null,
-    screenshotB64: item.screenshot_b64 ?? null,
-    evidenceHighlights: Array.isArray(item.evidence_highlights) ? item.evidence_highlights : [],
-    consoleErrors: Array.isArray(item.console_errors) ? item.console_errors : [],
-    networkFailures: Array.isArray(item.network_failures) ? item.network_failures : [],
-    isLive: true,
-  };
-}
-
-function buildSandboxPrPreview(finding: NormalizedFinding, repoId: string): PullRequestPreviewResponse {
-  const cleanFile = finding.file.split(':')[0] || 'e2e/checkout.spec.ts';
-  return {
-    repository_id: repoId,
-    repo_url: 'https://github.com/acme/storefront',
-    base_branch: 'main',
-    proposed_branch: `agentswarm/heal-${finding.id.replace(/[^a-zA-Z0-9_-]/g, '')}`,
-    pr_title: `chore(e2e): heal ${finding.category.toLowerCase()} in ${cleanFile}`,
-    pr_body: `Automated triage verdict: ${finding.verdict}\n\nReviewed via AgentSwarm Findings & Triage console.`,
-    file_path: cleanFile,
-    line_number: null,
-    suspected_source_file: finding.file,
-    code_root_cause: finding.verdict,
-    framework: 'playwright',
-    failed_selector: finding.failedSelector,
-    healed_selector: finding.healedSelector,
-    unified_diff: [
-      `--- a/${cleanFile}`,
-      `+++ b/${cleanFile}`,
-      '@@ -40,3 +40,3 @@',
-      finding.delLine,
-      finding.addLine,
-    ].join('\n'),
-    requires_human_approval: true,
   };
 }
 
 export default function FindingsPage() {
-  const {
-    dataMode,
-    apiUrl,
-    findings: sandboxFindings,
-    repos: sandboxRepos,
-    updateFindingStatusLocal,
-    showToast,
-  } = useApp();
+  const { apiUrl, refreshBackendStatus, showToast } = useApp();
 
-  const [liveFindings, setLiveFindings] = useState<FindingResponse[] | null>(null);
+  const [items, setItems] = useState<FindingResponse[]>([]);
   const [liveRepoId, setLiveRepoId] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [usingFallback, setUsingFallback] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string>('');
   const [actionBusy, setActionBusy] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<'all' | FindingStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | FindingCategory>('all');
   const [selectedId, setSelectedId] = useState<string>('');
   const [diffSplit, setDiffSplit] = useState<number>(50);
+  const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [prPreview, setPrPreview] = useState<PullRequestPreviewResponse | null>(null);
   const [prCreatedUrl, setPrCreatedUrl] = useState<string | null>(null);
 
   const compareBoxRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (dataMode !== 'live') {
-      setLiveFindings(null);
-      setLiveRepoId(null);
-      setUsingFallback(false);
-      setLoading(false);
-      return;
-    }
-
-    let cancelled = false;
+  const fetchData = useCallback(async () => {
     setLoading(true);
-    setUsingFallback(false);
-
-    Promise.all([
-      listFindings(undefined, apiUrl),
-      listRepositories(undefined, apiUrl).catch(() => []),
-    ])
-      .then(([findingsRes, reposRes]) => {
-        if (cancelled) return;
-        setLiveFindings(findingsRes);
-        if (reposRes.length > 0) {
-          setLiveRepoId(reposRes[0].id);
-        }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setLiveFindings(null);
-        setUsingFallback(true);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [dataMode, apiUrl]);
-
-  const items = useMemo<NormalizedFinding[]>(() => {
-    if (dataMode === 'live' && !usingFallback) {
-      return (liveFindings ?? []).map(normalizeLiveFinding);
+    setErrorMsg('');
+    try {
+      const [findingsRes, reposRes] = await Promise.all([
+        listFindings({ skipCache: true }, apiUrl),
+        listRepositories(undefined, apiUrl).catch(() => []),
+      ]);
+      setItems(findingsRes);
+      setLiveRepoId(reposRes[0]?.id ?? null);
+    } catch (err) {
+      setItems([]);
+      setErrorMsg(
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof Error
+            ? err.message
+            : 'Unable to load findings from backend',
+      );
+    } finally {
+      setLoading(false);
     }
-    return sandboxFindings.map(normalizeSandboxFinding);
-  }, [dataMode, usingFallback, liveFindings, sandboxFindings]);
+  }, [apiUrl]);
+
+  useEffect(() => {
+    void fetchData();
+  }, [fetchData]);
 
   const filtered = useMemo(() => {
     return items.filter((item) => {
@@ -282,6 +158,26 @@ export default function FindingsPage() {
     setPrPreview(null);
     setPrCreatedUrl(null);
   }, [selectedFinding?.id]);
+
+  // Lazy-load full screenshot & DOM excerpt only when a finding is selected
+  useEffect(() => {
+    if (!selectedFinding?.id) return;
+    if (selectedFinding.screenshot_b64 || !selectedFinding.has_screenshot) return;
+    let ignore = false;
+    setDetailLoading(true);
+    getFinding(selectedFinding.id, apiUrl)
+      .then((full) => {
+        if (ignore) return;
+        setItems((prev) => prev.map((item) => (item.id === full.id ? full : item)));
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!ignore) setDetailLoading(false);
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [apiUrl, selectedFinding?.has_screenshot, selectedFinding?.id, selectedFinding?.screenshot_b64]);
 
   const updateSplitFromClientX = useCallback((clientX: number) => {
     const box = compareBoxRef.current;
@@ -309,45 +205,19 @@ export default function FindingsPage() {
     [updateSplitFromClientX],
   );
 
-  const applyLocalStatus = useCallback(
-    (findingId: string, nextStatus: FindingStatus, updatedLive?: FindingResponse) => {
-      updateFindingStatusLocal(findingId, nextStatus);
-      setLiveFindings((prev) => {
-        if (!prev) return prev;
-        if (updatedLive) {
-          return prev.map((item) => (item.id === findingId ? updatedLive : item));
-        }
-        return prev.map((item) =>
-          item.id === findingId ? { ...item, status: nextStatus } : item,
-        );
-      });
-    },
-    [updateFindingStatusLocal],
-  );
-
   const handleStatusChange = async (nextStatus: FindingStatus, successToast: string) => {
     if (!selectedFinding || actionBusy) return;
     setActionBusy(nextStatus);
     try {
-      if (dataMode === 'live' && selectedFinding.isLive) {
-        const updated = await updateFindingStatus(
-          selectedFinding.id,
-          { status: nextStatus },
-          apiUrl,
-        );
-        applyLocalStatus(selectedFinding.id, updated.status, updated);
-        showToast(successToast);
-      } else {
-        applyLocalStatus(selectedFinding.id, nextStatus);
-        showToast(successToast);
-      }
+      const updated = await updateFindingStatus(
+        selectedFinding.id,
+        { status: nextStatus },
+        apiUrl,
+      );
+      setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      showToast(successToast);
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400) {
-        showToast(err.detail);
-      } else {
-        applyLocalStatus(selectedFinding.id, nextStatus);
-        showToast(`${successToast} (sandbox fallback)`);
-      }
+      showToast(err instanceof ApiError ? err.detail : 'Failed to update finding status');
     } finally {
       setActionBusy(null);
     }
@@ -357,29 +227,19 @@ export default function FindingsPage() {
     if (!selectedFinding || actionBusy) return;
     setActionBusy('heal');
     try {
-      if (dataMode === 'live' && selectedFinding.isLive) {
-        const updated = await healFinding(
-          selectedFinding.id,
-          {
-            failed_selector: selectedFinding.failedSelector,
-            dom_excerpt: selectedFinding.domExcerpt,
-            repo_id: selectedFinding.repoId,
-          },
-          apiUrl,
-        );
-        applyLocalStatus(selectedFinding.id, updated.status, updated);
-        showToast('Quick Heal verified semantic locator');
-      } else {
-        applyLocalStatus(selectedFinding.id, 'healed');
-        showToast('Quick Heal verified semantic locator');
-      }
+      const updated = await healFinding(
+        selectedFinding.id,
+        {
+          failed_selector: selectedFinding.failed_selector ?? null,
+          dom_excerpt: selectedFinding.dom_excerpt ?? null,
+          repo_id: selectedFinding.repo_id ?? null,
+        },
+        apiUrl,
+      );
+      setItems((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      showToast('Quick Heal verified semantic locator');
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400) {
-        showToast(err.detail);
-      } else {
-        applyLocalStatus(selectedFinding.id, 'healed');
-        showToast('Quick Heal verified semantic locator (sandbox fallback)');
-      }
+      showToast(err instanceof ApiError ? err.detail : 'Failed to heal finding');
     } finally {
       setActionBusy(null);
     }
@@ -387,40 +247,37 @@ export default function FindingsPage() {
 
   const handleApproveAndPreviewPr = async () => {
     if (!selectedFinding || actionBusy) return;
-    const repoId =
-      selectedFinding.repoId || liveRepoId || sandboxRepos[0]?.id || 'repo_acme';
+    const repoId = selectedFinding.repo_id || liveRepoId;
+    if (!repoId) {
+      showToast('Connect a repository in Repositories & Graph RAG first to generate a PR preview.');
+      return;
+    }
+    const failedSel = selectedFinding.failed_selector;
+    if (!failedSel) {
+      showToast('This finding has no failed selector to patch.');
+      return;
+    }
+    const { primaryLocator } = getPatchMeta(selectedFinding);
+    const filePath = (selectedFinding.target_test_file || selectedFinding.suspected_source_file || '').split(':')[0] || null;
+
     setActionBusy('pr-preview');
     setPrCreatedUrl(null);
     try {
-      if (dataMode === 'live' && selectedFinding.isLive && repoId) {
-        const preview = await generatePrPreview(
-          repoId,
-          {
-            file_path: selectedFinding.file.split(':')[0] || null,
-            failed_selector: selectedFinding.failedSelector,
-            healed_selector: selectedFinding.healedSelector,
-            action_description: selectedFinding.actionDescription,
-            dom_excerpt: selectedFinding.domExcerpt,
-          },
-          apiUrl,
-        );
-        setPrPreview(preview);
-        showToast('Generated live PR preview for review');
-      } else {
-        const drafted = buildSandboxPrPreview(selectedFinding, repoId);
-        setPrPreview(drafted);
-        applyLocalStatus(selectedFinding.id, 'healed');
-        showToast('PR drafted for verified patch');
-      }
+      const preview = await generatePrPreview(
+        repoId,
+        {
+          file_path: filePath,
+          failed_selector: failedSel,
+          healed_selector: primaryLocator || null,
+          action_description: selectedFinding.action_description ?? selectedFinding.scenario_title ?? null,
+          dom_excerpt: selectedFinding.dom_excerpt ?? null,
+        },
+        apiUrl,
+      );
+      setPrPreview(preview);
+      showToast('Generated live PR preview for review');
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400 && err.status !== 404) {
-        showToast(err.detail);
-      } else {
-        const drafted = buildSandboxPrPreview(selectedFinding, repoId);
-        setPrPreview(drafted);
-        applyLocalStatus(selectedFinding.id, 'healed');
-        showToast('PR preview drafted (sandbox fallback)');
-      }
+      showToast(err instanceof ApiError ? err.detail : 'Failed to generate PR preview');
     } finally {
       setActionBusy(null);
     }
@@ -436,15 +293,17 @@ export default function FindingsPage() {
           file_path: prPreview.file_path,
           failed_selector: prPreview.failed_selector,
           healed_selector: prPreview.healed_selector,
-          action_description: selectedFinding.actionDescription,
-          dom_excerpt: selectedFinding.domExcerpt,
+          action_description: selectedFinding.action_description ?? selectedFinding.scenario_title ?? null,
+          dom_excerpt: selectedFinding.dom_excerpt ?? null,
           human_approved: true,
         },
         apiUrl,
       );
       const url = typeof res.pr_url === 'string' ? res.pr_url : typeof res.url === 'string' ? res.url : null;
       setPrCreatedUrl(url ?? 'Pull request submitted');
-      applyLocalStatus(selectedFinding.id, 'healed');
+      setItems((prev) =>
+        prev.map((item) => (item.id === selectedFinding.id ? { ...item, status: 'healed' } : item)),
+      );
       showToast('Pull request created with human approval');
     } catch (err) {
       showToast(err instanceof ApiError ? err.detail : 'Unable to create pull request');
@@ -452,6 +311,50 @@ export default function FindingsPage() {
       setActionBusy(null);
     }
   };
+
+  const handleDeleteFindingMedia = async () => {
+    if (!selectedFinding || actionBusy) return;
+    setActionBusy('delete-media');
+    try {
+      await deleteFindingMedia(selectedFinding.id, apiUrl);
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === selectedFinding.id
+            ? { ...item, screenshot_b64: null, dom_excerpt: null, has_screenshot: false }
+            : item,
+        ),
+      );
+      showToast('Deleted screenshot & DOM excerpt from finding');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete screenshot');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleDeleteFinding = async () => {
+    if (!selectedFinding || actionBusy) return;
+    setActionBusy('delete');
+    try {
+      await deleteFinding(selectedFinding.id, apiUrl);
+      setItems((prev) => prev.filter((item) => item.id !== selectedFinding.id));
+      setSelectedId('');
+      void refreshBackendStatus();
+      showToast('Finding deleted');
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete finding');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const patchMeta = selectedFinding ? getPatchMeta(selectedFinding) : null;
+  const selectedTitle = selectedFinding
+    ? selectedFinding.scenario_title || selectedFinding.error_message || selectedFinding.category
+    : '';
+  const selectedFile = selectedFinding
+    ? selectedFinding.target_test_file || selectedFinding.suspected_source_file || selectedFinding.target_url
+    : '';
 
   return (
     <section className="app-section" aria-label="Findings and Triage">
@@ -497,27 +400,58 @@ export default function FindingsPage() {
             ))}
           </select>
 
-          {loading ? (
-            <span className="badge badge-brand">Syncing live findings…</span>
-          ) : usingFallback ? (
-            <span className="badge badge-warn">Backend unreachable · Sandbox fallback</span>
-          ) : null}
+          {loading ? <span className="badge badge-brand">Syncing live findings…</span> : null}
         </div>
 
-        <span style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
-          Select any finding to compare visual diffs and manage patch state
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
+            Select any finding to compare visual diffs and manage patch state
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={{ height: '30px', fontSize: '12px' }}
+            disabled={loading}
+            onClick={() => void fetchData()}
+          >
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {errorMsg ? (
+        <div
+          className="panel"
+          style={{
+            borderColor: 'rgba(220, 38, 38, 0.35)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '10px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: '13px', color: 'var(--err)' }}>{errorMsg}</span>
+          <button type="button" className="btn btn-secondary" onClick={() => void fetchData()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       <div className="findings-layout">
         <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {filtered.length === 0 ? (
+          {!loading && items.length === 0 ? (
             <div style={{ padding: '16px', color: 'var(--ink-2)', fontSize: '13px' }}>
-              No findings match current filters.
+              No findings recorded yet.
+            </div>
+          ) : filtered.length === 0 ? (
+            <div style={{ padding: '16px', color: 'var(--ink-2)', fontSize: '13px' }}>
+              {loading ? 'Loading findings…' : 'No findings match current filters.'}
             </div>
           ) : (
             filtered.map((item) => {
               const active = selectedFinding?.id === item.id;
+              const title = item.scenario_title || item.error_message || item.category;
               return (
                 <button
                   key={item.id}
@@ -540,9 +474,9 @@ export default function FindingsPage() {
                     </span>
                     <span className={`badge ${statusBadgeClass(item.status)}`}>{item.status}</span>
                   </div>
-                  <strong style={{ fontSize: '13.5px', textAlign: 'left' }}>{item.title}</strong>
+                  <strong style={{ fontSize: '13.5px', textAlign: 'left' }}>{title}</strong>
                   <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-3)' }} translate="no">
-                    {item.severity} · {item.nextAgent}
+                    {item.severity} · {item.recommended_next_agent || (item.needs_healing ? 'HealingAgent' : 'TriageAgent')}
                   </span>
                 </button>
               );
@@ -550,7 +484,7 @@ export default function FindingsPage() {
           )}
         </div>
 
-        {selectedFinding ? (
+        {selectedFinding && patchMeta ? (
           <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div>
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -560,16 +494,48 @@ export default function FindingsPage() {
                 <span className={`badge ${severityBadgeClass(selectedFinding.severity)}`}>
                   {selectedFinding.severity}
                 </span>
-                <span className="badge badge-ok">{selectedFinding.nextAgent}</span>
+                <span className="badge badge-ok">
+                  {selectedFinding.recommended_next_agent || (selectedFinding.needs_healing ? 'HealingAgent' : 'TriageAgent')}
+                </span>
                 <span className={`badge ${statusBadgeClass(selectedFinding.status)}`}>
                   status: {selectedFinding.status}
                 </span>
               </div>
-              <h2 style={{ fontSize: '19px', marginTop: '10px' }}>{selectedFinding.title}</h2>
+              <h2 style={{ fontSize: '19px', marginTop: '10px' }}>{selectedTitle}</h2>
               <p style={{ fontSize: '13.5px', color: 'var(--ink-2)', marginTop: '4px' }}>
-                {selectedFinding.verdict}
+                {selectedFinding.verdict || selectedFinding.root_cause_summary}
               </p>
-              {selectedFinding.evidenceHighlights.length > 0 ? (
+
+              {(selectedFinding.target_test_file ||
+                selectedFinding.suspected_source_file ||
+                selectedFinding.code_root_cause) ? (
+                <div
+                  className="info-box"
+                  style={{
+                    marginTop: '10px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '4px',
+                    fontSize: '12.5px',
+                  }}
+                >
+                  {selectedFinding.code_root_cause ? (
+                    <div>
+                      <strong>Code RAG Root Cause:</strong> {selectedFinding.code_root_cause}
+                    </div>
+                  ) : null}
+                  <div className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-2)', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                    {selectedFinding.target_test_file ? (
+                      <span>test: {selectedFinding.target_test_file}</span>
+                    ) : null}
+                    {selectedFinding.suspected_source_file ? (
+                      <span>source: {selectedFinding.suspected_source_file}</span>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
+              {selectedFinding.evidence_highlights?.length > 0 ? (
                 <ul
                   style={{
                     margin: '10px 0 0',
@@ -581,7 +547,7 @@ export default function FindingsPage() {
                     gap: '4px',
                   }}
                 >
-                  {selectedFinding.evidenceHighlights.map((ev, idx) => (
+                  {selectedFinding.evidence_highlights.map((ev, idx) => (
                     <li key={idx}>{ev}</li>
                   ))}
                 </ul>
@@ -628,7 +594,9 @@ export default function FindingsPage() {
                         color: '#991B1B',
                       }}
                     >
-                      {selectedFinding.beforeLabel}
+                      {selectedFinding.failed_selector
+                        ? `${selectedFinding.failed_selector} missing`
+                        : selectedFinding.error_message.slice(0, 60)}
                     </div>
                   </div>
                 </div>
@@ -652,7 +620,7 @@ export default function FindingsPage() {
                         fontWeight: 600,
                       }}
                     >
-                      {selectedFinding.afterLabel}
+                      {patchMeta.primaryLocator || selectedFinding.code_root_cause || 'Verified triage guard'}
                     </div>
                   </div>
                 </div>
@@ -677,18 +645,29 @@ export default function FindingsPage() {
               />
             </div>
 
-            {selectedFinding.screenshotB64 ? (
+            {selectedFinding.screenshot_b64 ? (
               <div className="info-box" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <strong style={{ fontSize: '12.5px', color: 'var(--ink)' }}>
-                  Captured Failure Screenshot
-                </strong>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <strong style={{ fontSize: '12.5px', color: 'var(--ink)' }}>
+                    Captured Failure Screenshot
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: '26px', fontSize: '11.5px', color: 'var(--err)' }}
+                    disabled={actionBusy !== null}
+                    onClick={() => void handleDeleteFindingMedia()}
+                  >
+                    {actionBusy === 'delete-media' ? 'Deleting…' : 'Delete Screenshot'}
+                  </button>
+                </div>
                 <img
                   src={
-                    selectedFinding.screenshotB64.startsWith('data:')
-                      ? selectedFinding.screenshotB64
-                      : `data:image/png;base64,${selectedFinding.screenshotB64}`
+                    selectedFinding.screenshot_b64.startsWith('data:')
+                      ? selectedFinding.screenshot_b64
+                      : `data:image/png;base64,${selectedFinding.screenshot_b64}`
                   }
-                  alt={`Screenshot for ${selectedFinding.title}`}
+                  alt={`Screenshot for ${selectedTitle}`}
                   style={{
                     width: '100%',
                     maxHeight: '240px',
@@ -698,16 +677,20 @@ export default function FindingsPage() {
                   }}
                 />
               </div>
+            ) : detailLoading && selectedFinding.has_screenshot ? (
+              <div className="info-box" style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>
+                Loading failure screenshot…
+              </div>
             ) : null}
 
             <div className="diff-card">
               <div className="diff-head">
-                <span translate="no">{selectedFinding.file}</span>
+                <span translate="no">{selectedFile}</span>
                 <span>status: {selectedFinding.status}</span>
               </div>
               <div className="diff-body">
-                <div className="diff-line diff-del">{selectedFinding.delLine}</div>
-                <div className="diff-line diff-add">{selectedFinding.addLine}</div>
+                <div className="diff-line diff-del">{patchMeta.delLine}</div>
+                <div className="diff-line diff-add">{patchMeta.addLine}</div>
               </div>
             </div>
 
@@ -716,7 +699,7 @@ export default function FindingsPage() {
                 type="button"
                 className="btn btn-primary"
                 disabled={actionBusy !== null}
-                onClick={handleApproveAndPreviewPr}
+                onClick={() => void handleApproveAndPreviewPr()}
               >
                 {actionBusy === 'pr-preview' ? 'Generating PR Preview…' : 'Approve & Preview PR'}
               </button>
@@ -724,7 +707,7 @@ export default function FindingsPage() {
                 type="button"
                 className="btn btn-secondary"
                 disabled={actionBusy !== null}
-                onClick={handleQuickHeal}
+                onClick={() => void handleQuickHeal()}
               >
                 {actionBusy === 'heal' ? 'Healing…' : 'Run Quick Heal'}
               </button>
@@ -732,7 +715,7 @@ export default function FindingsPage() {
                 type="button"
                 className="btn btn-secondary"
                 disabled={actionBusy !== null}
-                onClick={() => handleStatusChange('acknowledged', 'Finding acknowledged')}
+                onClick={() => void handleStatusChange('acknowledged', 'Finding acknowledged')}
               >
                 Acknowledge
               </button>
@@ -740,9 +723,17 @@ export default function FindingsPage() {
                 type="button"
                 className="btn btn-secondary"
                 disabled={actionBusy !== null}
-                onClick={() => handleStatusChange('resolved', 'Finding resolved')}
+                onClick={() => void handleStatusChange('resolved', 'Finding resolved')}
               >
                 Resolve
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={actionBusy !== null}
+                onClick={() => void handleDeleteFinding()}
+              >
+                {actionBusy === 'delete' ? 'Deleting…' : 'Delete'}
               </button>
             </div>
 
@@ -786,16 +777,14 @@ export default function FindingsPage() {
                   </pre>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                  {dataMode === 'live' && selectedFinding.isLive ? (
-                    <button
-                      type="button"
-                      className="btn btn-brand"
-                      disabled={actionBusy !== null}
-                      onClick={handleCreateLivePr}
-                    >
-                      {actionBusy === 'pr-create' ? 'Submitting PR…' : 'Confirm & Create PR'}
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-brand"
+                    disabled={actionBusy !== null}
+                    onClick={() => void handleCreateLivePr()}
+                  >
+                    {actionBusy === 'pr-create' ? 'Submitting PR…' : 'Confirm & Create PR'}
+                  </button>
                   <button
                     type="button"
                     className="btn btn-ghost"
@@ -814,7 +803,7 @@ export default function FindingsPage() {
           </div>
         ) : (
           <div className="panel" style={{ color: 'var(--ink-2)', fontSize: '13.5px' }}>
-            Select or clear filters to inspect a finding.
+            {loading ? 'Loading finding details…' : 'Select or clear filters to inspect a finding.'}
           </div>
         )}
       </div>
