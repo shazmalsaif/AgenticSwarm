@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -24,8 +25,10 @@ import app.api.storage as storage_api
 import app.api.test_runs as test_runs_api
 from app.auth import create_access_token, hash_password
 from app.database.connection import Base, get_db
-from app.database.models import User
+from app.database.models import AuthToken, User
 from app.main import app
+from app.services import email_service
+from app.services.email_service import EmailDeliveryError
 from app.services.persistence_service import PersistenceService
 from app.services.repository_service import RepositoryService
 
@@ -36,7 +39,7 @@ def _make_sqlite_session_factory():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(bind=engine, tables=[User.__table__])
+    Base.metadata.create_all(bind=engine, tables=[User.__table__, AuthToken.__table__])
     return sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -184,8 +187,8 @@ def test_unauth_and_demo_rejected():
 def test_user_isolation_and_lightweight_lists():
     Session = _make_sqlite_session_factory()
     db_init = Session()
-    u1 = User(email="alice@example.com", hashed_password=hash_password("secret123"), full_name="Alice")
-    u2 = User(email="bob@example.com", hashed_password=hash_password("secret123"), full_name="Bob")
+    u1 = User(email="alice@example.com", hashed_password=hash_password("secret123"), full_name="Alice", email_verified=True)
+    u2 = User(email="bob@example.com", hashed_password=hash_password("secret123"), full_name="Bob", email_verified=True)
     db_init.add_all([u1, u2])
     db_init.commit()
     db_init.refresh(u1)
@@ -347,11 +350,107 @@ def test_12h_ttl_and_bounded_ram_cache():
     assert "run-cap-2" in mem._test_runs
 
 
+def test_email_verification_and_password_reset_flow():
+    Session = _make_sqlite_session_factory()
+
+    def override_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    sent: list[dict[str, str]] = []
+    orig_send_email = email_service.send_email
+
+    def fake_send_email(*, to_email: str, subject: str, html_body: str, text_body: str) -> None:
+        sent.append({"to": to_email, "subject": subject, "text": text_body, "html": html_body})
+
+    email_service.send_email = fake_send_email
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+
+        # 1) Signup sends verification email and blocks login until verified
+        r = client.post(
+            "/api/auth/signup",
+            json={"email": "newuser@example.com", "password": "oldpassword", "full_name": "New User"},
+            headers={"Origin": "http://localhost:3000"},
+        )
+        assert r.status_code == 201, r.text
+        data = r.json()
+        assert data["requires_verification"] is True
+        assert data["access_token"] is None
+        assert len(sent) == 1
+        m = re.search(r"http://localhost:3000/verify-email\?token=([A-Za-z0-9_\-]+)", sent[0]["text"])
+        assert m, f"Missing verify link in: {sent[0]['text']}"
+        verify_token = m.group(1)
+
+        # Login blocked while unverified
+        r_login = client.post("/api/auth/login", json={"email": "newuser@example.com", "password": "oldpassword"})
+        assert r_login.status_code == 403
+
+        # Unverified user JWT rejected on /api/auth/me
+        db_chk = Session()
+        u = db_chk.query(User).filter(User.email == "newuser@example.com").first()
+        u_id = u.id
+        db_chk.close()
+        tok_unverified = create_access_token({"sub": str(u_id), "email": "newuser@example.com"})
+        assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok_unverified}"}).status_code == 403
+
+        # Resend within 60s hits cooldown (429)
+        assert client.post("/api/auth/resend-verification", json={"email": "newuser@example.com"}).status_code == 429
+
+        # Verify email succeeds & logs user in
+        r_ver = client.post("/api/auth/verify-email", json={"token": verify_token})
+        assert r_ver.status_code == 200, r_ver.text
+        jwt_tok = r_ver.json()["access_token"]
+        assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {jwt_tok}"}).json()["email_verified"] is True
+
+        # Reusing verification token fails
+        assert client.post("/api/auth/verify-email", json={"token": verify_token}).status_code == 400
+
+        # 2) Forgot password + reset password
+        r_forgot = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "newuser@example.com"},
+            headers={"Origin": "http://localhost:3000"},
+        )
+        assert r_forgot.status_code == 200
+        assert len(sent) == 2
+        m2 = re.search(r"http://localhost:3000/reset-password\?token=([A-Za-z0-9_\-]+)", sent[1]["text"])
+        assert m2, f"Missing reset link in: {sent[1]['text']}"
+        reset_token = m2.group(1)
+
+        r_reset = client.post("/api/auth/reset-password", json={"token": reset_token, "new_password": "newpassword"})
+        assert r_reset.status_code == 200, r_reset.text
+
+        # Old password fails, new password works, token cannot be reused
+        assert client.post("/api/auth/login", json={"email": "newuser@example.com", "password": "oldpassword"}).status_code == 401
+        assert client.post("/api/auth/login", json={"email": "newuser@example.com", "password": "newpassword"}).status_code == 200
+        assert client.post("/api/auth/reset-password", json={"token": reset_token, "new_password": "another"}).status_code == 400
+
+        # 3) EmailDeliveryError rolls back signup cleanly (503, no orphan row)
+        def fail_send_email(*, to_email: str, subject: str, html_body: str, text_body: str) -> None:
+            raise EmailDeliveryError("SMTP down")
+
+        email_service.send_email = fail_send_email
+        r_fail = client.post("/api/auth/signup", json={"email": "orphan@example.com", "password": "password123"})
+        assert r_fail.status_code == 503
+        db_chk2 = Session()
+        assert db_chk2.query(User).filter(User.email == "orphan@example.com").first() is None
+        db_chk2.close()
+    finally:
+        email_service.send_email = orig_send_email
+        app.dependency_overrides.clear()
+
+
 if __name__ == "__main__":
     tests = [
         test_unauth_and_demo_rejected,
         test_user_isolation_and_lightweight_lists,
         test_12h_ttl_and_bounded_ram_cache,
+        test_email_verification_and_password_reset_flow,
     ]
     for fn in tests:
         fn()

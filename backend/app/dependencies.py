@@ -7,6 +7,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .auth import decode_access_token
+from .config import settings
 from .database.connection import get_db
 from .database.models import User
 
@@ -57,6 +58,12 @@ def get_user_from_token(token: str, db: Session) -> User:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account has been deactivated",
+        )
+
+    if settings.REQUIRE_EMAIL_VERIFICATION and not getattr(user, "email_verified", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before accessing AgentSwarm.",
         )
 
     return user

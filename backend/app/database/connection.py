@@ -57,6 +57,9 @@ def init_db():
 
     # Idempotent column migrations + one-time purge of unowned legacy/demo rows
     with engine.connect() as mconn:
+        mconn.execute(text("ALTER TABLE agenticswarm.users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;"))
+        mconn.execute(text("ALTER TABLE agenticswarm.users ALTER COLUMN email_verified SET DEFAULT FALSE;"))
+        mconn.execute(text("ALTER TABLE agenticswarm.users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;"))
         mconn.execute(text("ALTER TABLE agenticswarm.repositories ADD COLUMN IF NOT EXISTS user_id INTEGER;"))
         mconn.execute(text("CREATE INDEX IF NOT EXISTS ix_repositories_user_id ON agenticswarm.repositories (user_id);"))
         mconn.execute(text("ALTER TABLE agenticswarm.test_runs ADD COLUMN IF NOT EXISTS user_id INTEGER;"))

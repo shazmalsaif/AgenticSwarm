@@ -20,6 +20,21 @@ class Settings:
     SECRET_KEY: str = os.getenv("SECRET_KEY", "agentswarm_super_secret_jwt_key_2026_x99!a@")
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    REQUIRE_EMAIL_VERIFICATION: bool = (os.getenv("REQUIRE_EMAIL_VERIFICATION") or "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+
+    # Email delivery (Plan 2: Gmail SMTP App Password; switchable to Plan 1: Resend via .env)
+    FRONTEND_URL: str = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    EMAIL_PROVIDER: str = (os.getenv("EMAIL_PROVIDER") or "auto").strip().lower()
+    SMTP_HOST: str = (os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT") or "587")
+    SMTP_USER: str = (os.getenv("SMTP_USER") or "").strip()
+    SMTP_PASSWORD: str = (os.getenv("SMTP_PASSWORD") or "").replace(" ", "").strip()
+    EMAIL_FROM: str = (os.getenv("EMAIL_FROM") or "").strip()
+    RESEND_API_KEY: str = (os.getenv("RESEND_API_KEY") or "").strip()
     
     # CORS
     CORS_ORIGINS: list[str] = [
