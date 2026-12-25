@@ -18,11 +18,15 @@ export function GlobalOverlays() {
     theme,
     motion,
     apiUrl,
+    user,
+    authLoading,
+    authRedirectTo,
     toasts,
     cmdkOpen,
     authOpen,
     openCmdk,
     closeCmdk,
+    openAuth,
     closeAuth,
     toggleTheme,
     toggleMotion,
@@ -48,15 +52,22 @@ export function GlobalOverlays() {
   const [resendBusy, setResendBusy] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  const commands = useMemo<CmdItem[]>(
-    () => [
-      { id: 'overview', label: 'Go to Overview', hint: '/app', action: () => router.push('/app') },
-      { id: 'run', label: 'Launch New Swarm Run', hint: '/app/run', action: () => router.push('/app/run') },
-      { id: 'trace', label: 'Open Live Trace Studio', hint: '/app/trace', action: () => router.push('/app/trace') },
-      { id: 'findings', label: 'Inspect Findings & Triage', hint: '/app/findings', action: () => router.push('/app/findings') },
-      { id: 'repos', label: 'Query Hybrid & Graph Code RAG', hint: '/app/repos', action: () => router.push('/app/repos') },
-      { id: 'agents', label: 'Agents & Locator Healing', hint: '/app/agents', action: () => router.push('/app/agents') },
-      { id: 'settings', label: 'Backend & Guardrails Settings', hint: '/app/settings', action: () => router.push('/app/settings') },
+  const commands = useMemo<CmdItem[]>(() => {
+    const go = (route: string) => () => {
+      if (route.startsWith('/app') && !user) {
+        openAuth(route);
+        return;
+      }
+      router.push(route);
+    };
+    return [
+      { id: 'overview', label: 'Go to Overview', hint: '/app', action: go('/app') },
+      { id: 'run', label: 'Launch New Swarm Run', hint: '/app/run', action: go('/app/run') },
+      { id: 'trace', label: 'Open Live Trace Studio', hint: '/app/trace', action: go('/app/trace') },
+      { id: 'findings', label: 'Inspect Findings & Triage', hint: '/app/findings', action: go('/app/findings') },
+      { id: 'repos', label: 'Query Hybrid & Graph Code RAG', hint: '/app/repos', action: go('/app/repos') },
+      { id: 'agents', label: 'Agents & Locator Healing', hint: '/app/agents', action: go('/app/agents') },
+      { id: 'settings', label: 'Backend & Guardrails Settings', hint: '/app/settings', action: go('/app/settings') },
       { id: 'home', label: 'Back to Marketing Website', hint: '/', action: () => router.push('/') },
       {
         id: 'theme',
@@ -70,9 +81,8 @@ export function GlobalOverlays() {
         hint: 'Motion',
         action: toggleMotion,
       },
-    ],
-    [motion, router, theme, toggleMotion, toggleTheme],
-  );
+    ];
+  }, [motion, openAuth, router, theme, toggleMotion, toggleTheme, user]);
 
   const filteredCommands = useMemo(() => {
     const q = cmdQuery.trim().toLowerCase();
@@ -112,6 +122,18 @@ export function GlobalOverlays() {
       dlg.close();
     }
   }, [cmdkOpen]);
+
+  useEffect(() => {
+    if (authLoading || user || typeof window === 'undefined') return;
+    if (window.location.pathname !== '/') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('auth') === '1') {
+      const next = params.get('next');
+      const safeNext = next && next.startsWith('/app') ? next : '/app';
+      openAuth(safeNext);
+      window.history.replaceState({}, '', '/');
+    }
+  }, [authLoading, openAuth, user]);
 
   useEffect(() => {
     const dlg = authDialogRef.current;
@@ -201,7 +223,7 @@ export function GlobalOverlays() {
         const signedInUser = await loginWithApi({ email: cleanEmail, password });
         closeAuth();
         showToast(`Signed in as ${signedInUser.email}`);
-        router.push('/app');
+        router.push(authRedirectTo || '/app');
         return;
       }
 
@@ -219,7 +241,7 @@ export function GlobalOverlays() {
       }
       closeAuth();
       showToast(`Signed in as ${signupRes.user.email}`);
-      router.push('/app');
+      router.push(authRedirectTo || '/app');
     } catch (err) {
       const message =
         err instanceof ApiError

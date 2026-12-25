@@ -144,7 +144,7 @@ function VerifyEmailContent() {
                 {resendBusy ? 'Sending…' : 'Resend Confirmation Email'}
               </button>
             </form>
-            <Link href="/app" className="btn btn-secondary" style={{ textAlign: 'center' }}>
+            <Link href="/?auth=1" className="btn btn-secondary" style={{ textAlign: 'center' }}>
               Back to Sign In
             </Link>
           </>

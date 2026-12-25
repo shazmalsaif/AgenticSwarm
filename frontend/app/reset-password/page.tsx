@@ -80,7 +80,7 @@ function ResetPasswordContent() {
             <p style={{ fontSize: '13.5px', color: 'var(--err)' }}>
               No password reset token found in this link. Request a new reset email from Sign In.
             </p>
-            <Link href="/app" className="btn btn-primary btn-pill" style={{ textAlign: 'center' }}>
+            <Link href="/?auth=1" className="btn btn-primary btn-pill" style={{ textAlign: 'center' }}>
               Back to Sign In
             </Link>
           </>
@@ -93,7 +93,7 @@ function ResetPasswordContent() {
             >
               {successMsg}
             </div>
-            <Link href="/app" className="btn btn-primary btn-pill" style={{ textAlign: 'center' }}>
+            <Link href="/?auth=1" className="btn btn-primary btn-pill" style={{ textAlign: 'center' }}>
               Sign In to Workspace
             </Link>
           </>
@@ -138,7 +138,7 @@ function ResetPasswordContent() {
             <button type="submit" className="btn btn-primary btn-pill" disabled={busy}>
               {busy ? 'Updating password…' : 'Update Password'}
             </button>
-            <Link href="/app" className="btn btn-secondary" style={{ textAlign: 'center' }}>
+            <Link href="/?auth=1" className="btn btn-secondary" style={{ textAlign: 'center' }}>
               Back to Sign In
             </Link>
           </form>

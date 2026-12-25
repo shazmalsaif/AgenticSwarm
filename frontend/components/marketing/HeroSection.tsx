@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { useApp } from '@/components/AppProvider';
 import { HERO_SCENARIOS, type HeroScenario } from '@/lib/demo-data';
 
 const SCENARIO_KEYS: HeroScenario['key'][] = ['drift', 'regression', 'overlay'];
@@ -81,6 +82,14 @@ const HeroBackdrop = React.memo(function HeroBackdrop() {
 
 export function HeroSection() {
   const router = useRouter();
+  const { user, openAuth } = useApp();
+
+  const guardNav = (href: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!user) {
+      e.preventDefault();
+      openAuth(href);
+    }
+  };
 
   const [targetUrl, setTargetUrl] = useState('https://staging.acme.dev/checkout');
   const [urlError, setUrlError] = useState('');
@@ -125,7 +134,12 @@ export function HeroSection() {
     }
 
     setUrlError('');
-    router.push(`/app/run?url=${encodeURIComponent(val)}`);
+    const target = `/app/run?url=${encodeURIComponent(val)}`;
+    if (!user) {
+      openAuth(target);
+      return;
+    }
+    router.push(target);
   };
 
   const sc = HERO_SCENARIOS[activeScenario];
@@ -146,10 +160,10 @@ export function HeroSection() {
           </p>
 
           <div className="hero-cta-row">
-            <Link href="/app" className="btn btn-primary btn-pill">
+            <Link href="/app" className="btn btn-primary btn-pill" onClick={guardNav('/app')}>
               Launch Workspace
             </Link>
-            <Link href="/app/trace" className="btn btn-secondary btn-pill">
+            <Link href="/app/trace" className="btn btn-secondary btn-pill" onClick={guardNav('/app/trace')}>
               Explore Live Trace
             </Link>
           </div>
@@ -373,7 +387,7 @@ export function HeroSection() {
                   {`Step ${stageStep + 1} of 5 · ${sc.stepLabels[stageStep]}`}
                 </span>
               </div>
-              <Link href="/app/findings" style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--brand)' }}>
+              <Link href="/app/findings" onClick={guardNav('/app/findings')} style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--brand)' }}>
                 Inspect in Workspace →
               </Link>
             </div>

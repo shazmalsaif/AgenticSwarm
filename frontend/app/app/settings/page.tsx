@@ -310,7 +310,7 @@ export default function SettingsPage() {
                   Sign Out
                 </button>
               ) : (
-                <button type="button" className="btn btn-primary" onClick={openAuth}>
+                <button type="button" className="btn btn-primary" onClick={() => openAuth('/app/settings')}>
                   Sign In
                 </button>
               )}

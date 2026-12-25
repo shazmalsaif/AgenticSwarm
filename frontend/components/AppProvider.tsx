@@ -49,6 +49,7 @@ export interface AppContextValue {
   toasts: ToastItem[];
   cmdkOpen: boolean;
   authOpen: boolean;
+  authRedirectTo: string;
   objectives: string[];
   toggleTheme: () => void;
   setTheme: (next: ThemeMode) => void;
@@ -58,7 +59,7 @@ export interface AppContextValue {
   showToast: (message: string) => void;
   openCmdk: () => void;
   closeCmdk: () => void;
-  openAuth: () => void;
+  openAuth: (nextPath?: string) => void;
   closeAuth: () => void;
   loginWithApi: (credentials: UserLogin) => Promise<UserResponse>;
   signupWithApi: (payload: UserSignup) => Promise<SignupResponse>;
@@ -109,6 +110,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
   const [authOpen, setAuthOpen] = useState<boolean>(false);
+  const [authRedirectTo, setAuthRedirectTo] = useState<string>('/app');
   const [objectives, setObjectivesState] = useState<string[]>([]);
 
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -283,7 +285,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const openCmdk = useCallback(() => setCmdkOpen(true), []);
   const closeCmdk = useCallback(() => setCmdkOpen(false), []);
-  const openAuth = useCallback(() => setAuthOpen(true), []);
+  const openAuth = useCallback((nextPath?: string) => {
+    const safeNext =
+      typeof nextPath === 'string' && nextPath.startsWith('/app') ? nextPath : '/app';
+    setAuthRedirectTo(safeNext);
+    setAuthOpen(true);
+  }, []);
   const closeAuth = useCallback(() => setAuthOpen(false), []);
 
   const completeAuthSession = useCallback(
@@ -358,6 +365,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toasts,
       cmdkOpen,
       authOpen,
+      authRedirectTo,
       objectives,
       toggleTheme,
       setTheme,
@@ -390,6 +398,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toasts,
       cmdkOpen,
       authOpen,
+      authRedirectTo,
       objectives,
       toggleTheme,
       setTheme,

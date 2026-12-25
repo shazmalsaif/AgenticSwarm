@@ -42,7 +42,14 @@ const BRAND_MARK_SVG = (
 );
 
 export function CapabilitiesAndApi() {
-  const { showToast } = useApp();
+  const { showToast, user, openAuth } = useApp();
+
+  const guardNav = (href: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!user) {
+      e.preventDefault();
+      openAuth(href);
+    }
+  };
 
   const [selectedCat, setSelectedCat] = useState<FindingCategory>('SELECTOR_DRIFT');
   const [selectedProv, setSelectedProv] = useState<string>('google_genai');
@@ -269,12 +276,13 @@ export function CapabilitiesAndApi() {
               Launch the interactive workspace to configure test runs, scrub through traces, query Hybrid Code RAG, and review locator patches.
             </p>
             <div className="hero-cta-row">
-              <Link href="/app" className="btn btn-brand btn-pill">
+              <Link href="/app" className="btn btn-brand btn-pill" onClick={guardNav('/app')}>
                 Launch Workspace
               </Link>
               <Link
                 href="/app/settings"
                 className="btn btn-secondary btn-pill"
+                onClick={guardNav('/app/settings')}
                 style={{
                   background: 'transparent',
                   color: '#FFFFFF',
@@ -292,7 +300,14 @@ export function CapabilitiesAndApi() {
 }
 
 export function MarketingFooter() {
-  const { backendOnline, apiUrl } = useApp();
+  const { backendOnline, apiUrl, user, openAuth } = useApp();
+
+  const guardNav = (href: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!user) {
+      e.preventDefault();
+      openAuth(href);
+    }
+  };
 
   return (
     <footer className="site-footer">
@@ -329,16 +344,16 @@ export function MarketingFooter() {
             <h4>Workspace</h4>
             <ul>
               <li>
-                <Link href="/app">Dashboard</Link>
+                <Link href="/app" onClick={guardNav('/app')}>Dashboard</Link>
               </li>
               <li>
-                <Link href="/app/run">Launch Run</Link>
+                <Link href="/app/run" onClick={guardNav('/app/run')}>Launch Run</Link>
               </li>
               <li>
-                <Link href="/app/trace">Live Trace Studio</Link>
+                <Link href="/app/trace" onClick={guardNav('/app/trace')}>Live Trace Studio</Link>
               </li>
               <li>
-                <Link href="/app/findings">Findings &amp; Triage</Link>
+                <Link href="/app/findings" onClick={guardNav('/app/findings')}>Findings &amp; Triage</Link>
               </li>
             </ul>
           </div>
@@ -350,10 +365,10 @@ export function MarketingFooter() {
                 <a href="#api-setup">Test Runs API</a>
               </li>
               <li>
-                <Link href="/app/repos">Repositories RAG</Link>
+                <Link href="/app/repos" onClick={guardNav('/app/repos')}>Repositories RAG</Link>
               </li>
               <li>
-                <Link href="/app/agents">Quick Heal</Link>
+                <Link href="/app/agents" onClick={guardNav('/app/agents')}>Quick Heal</Link>
               </li>
             </ul>
           </div>
@@ -368,7 +383,7 @@ export function MarketingFooter() {
                 <a href="#api-setup">Playwright + pgvector</a>
               </li>
               <li>
-                <Link href="/app/settings">Guardrails</Link>
+                <Link href="/app/settings" onClick={guardNav('/app/settings')}>Guardrails</Link>
               </li>
             </ul>
           </div>

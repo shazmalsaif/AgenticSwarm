@@ -102,7 +102,13 @@ export function MarketingHeader() {
               type="button"
               className="btn btn-ghost header-desktop-only"
               id="btn-open-signin"
-              onClick={openAuth}
+              onClick={() => {
+                if (user) {
+                  router.push('/app');
+                } else {
+                  openAuth('/app');
+                }
+              }}
             >
               {user ? user.email : 'Sign in'}
             </button>
@@ -113,6 +119,12 @@ export function MarketingHeader() {
               className="btn btn-primary btn-pill header-workspace-cta"
               onMouseEnter={() => router.prefetch('/app')}
               onFocus={() => router.prefetch('/app')}
+              onClick={(e) => {
+                if (!user) {
+                  e.preventDefault();
+                  openAuth('/app');
+                }
+              }}
             >
               Open Workspace
             </Link>
@@ -197,7 +209,11 @@ export function MarketingHeader() {
           type="button"
           onClick={() => {
             closeMobile();
-            openAuth();
+            if (user) {
+              router.push('/app');
+            } else {
+              openAuth('/app');
+            }
           }}
         >
           <span>{user ? user.email : 'Sign in'}</span>
@@ -209,7 +225,13 @@ export function MarketingHeader() {
         <Link
           href="/app"
           className="btn btn-primary btn-pill mobile-drawer-cta"
-          onClick={closeMobile}
+          onClick={(e) => {
+            closeMobile();
+            if (!user) {
+              e.preventDefault();
+              openAuth('/app');
+            }
+          }}
         >
           Open Workspace
         </Link>
