@@ -10,13 +10,16 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent, build_swarm_graph
+from ..database.models import User
+from ..dependencies import require_current_user, require_current_user_media
 from ..services.llm_service import list_available_models
 from ..services.persistence_service import get_persistence_service
+from ..services.repository_service import get_repository_service
 from ..browser.playwright_runner import (
     BrowserSession,
     PlaywrightRunConfig,
@@ -25,7 +28,7 @@ from ..browser.playwright_runner import (
 )
 from ..browser.trace_manager import get_stream_manager, get_trace_manager
 from .findings import record_finding_from_run
-from .projects import _PROJECTS
+from .projects import get_user_project
 
 router = APIRouter(prefix="/api/test-runs", tags=["Test Runs"])
 logger = logging.getLogger(__name__)
@@ -39,7 +42,7 @@ TestRunStatus = Literal["passed", "healed", "failed"]
 class TestRunCreateRequest(BaseModel):
     """Payload to launch an end-to-end LangGraph multi-agent test run."""
 
-    project_id: Optional[str] = Field("proj-staging-demo", description="Target project ID")
+    project_id: Optional[str] = Field(None, description="Target project ID")
     repo_id: Optional[str] = Field(None, description="Optional connected repository ID for Hybrid Code RAG")
     target_url: Optional[str] = Field(None, description="Override URL; defaults to project target_url when omitted")
     dom_summary: Optional[str] = Field(None, description="Optional DOM or route summary for planning")
@@ -88,13 +91,14 @@ class TestRunResponse(BaseModel):
     failures_count: int
     healed_count: int
     finding_ids: list[str] = Field(default_factory=list)
-    test_plan: dict[str, Any]
-    personas: dict[str, Any]
-    navigation_results: list[dict[str, Any]]
+    test_plan: dict[str, Any] = Field(default_factory=dict)
+    personas: dict[str, Any] = Field(default_factory=dict)
+    navigation_results: list[dict[str, Any]] = Field(default_factory=list)
     trace_artifacts: list[dict[str, Any]] = Field(default_factory=list)
     video_urls: list[str] = Field(default_factory=list)
-    triage_report: dict[str, Any]
+    triage_report: dict[str, Any] = Field(default_factory=dict)
     healing_report: Optional[dict[str, Any]] = None
+    has_media: bool = False
     executive_summary: str = ""
     coverage_summary: dict[str, Any] = Field(default_factory=dict)
     steps_summary: dict[str, int] = Field(default_factory=dict)
@@ -272,20 +276,34 @@ def _build_run_result_summaries(
     return executive_summary, steps_summary, task_results
 
 
-def _get_or_404(run_id: str) -> TestRunResponse:
-    record = get_persistence_service().get_test_run(run_id)
+def _get_or_404(run_id: str, user_id: int) -> TestRunResponse:
+    record = get_persistence_service().get_test_run(run_id, user_id=user_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Test run '{run_id}' not found")
     return TestRunResponse.model_validate(record)
 
 
-def _resolve_target_url(project_id: Optional[str], explicit_url: Optional[str]) -> str:
+def _assert_stream_owner(stream_id: str, user_id: int) -> None:
+    owner_id = get_stream_manager().get_owner_id(stream_id)
+    if owner_id is not None and owner_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Stream '{stream_id}' not found")
+
+
+def _resolve_target_url(
+    project_id: Optional[str],
+    explicit_url: Optional[str],
+    user_id: Optional[int] = None,
+) -> str:
     if explicit_url and explicit_url.strip():
         url = explicit_url.strip()
         return url if url.startswith(("http://", "https://")) else f"https://{url}"
-    if project_id and project_id in _PROJECTS:
-        return _PROJECTS[project_id].target_url
-    return "https://staging.store.nexus"
+    project = get_user_project(user_id, project_id)
+    if project:
+        return project.target_url
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Provide a target_url or valid project_id before starting a run.",
+    )
 
 
 def _resolve_model_choice(provider: Optional[str], model_name: Optional[str]) -> tuple[str, str]:
@@ -305,9 +323,15 @@ def _resolve_model_choice(provider: Optional[str], model_name: Optional[str]) ->
     return resolved_provider, resolved_model
 
 
-def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
+def _execute_swarm_run(payload: TestRunCreateRequest, user_id: Optional[int] = None) -> TestRunResponse:
     run_id = f"run-{uuid4().hex[:8]}"
-    resolved_url = _resolve_target_url(payload.project_id, payload.target_url)
+    resolved_url = _resolve_target_url(payload.project_id, payload.target_url, user_id=user_id)
+    if payload.repo_id and user_id is not None:
+        if get_repository_service().get_repository(payload.repo_id, user_id=user_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Repository '{payload.repo_id}' not found",
+            )
     resolved_provider, resolved_model = _resolve_model_choice(payload.provider, payload.model_name)
     stream_mgr = get_stream_manager()
 
@@ -318,6 +342,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
             provider=resolved_provider,
             model_name=resolved_model,
             run_id=run_id,
+            user_id=user_id,
         )
 
     acquired = _SWARM_RUN_SEMAPHORE.acquire(blocking=False)
@@ -454,6 +479,7 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         patch = suggestions_by_id.get(fid)
         recorded = record_finding_from_run(
             failure,
+            user_id=user_id,
             project_id=payload.project_id,
             repo_id=payload.repo_id,
             test_run_id=run_id,
@@ -542,26 +568,34 @@ def _execute_swarm_run(payload: TestRunCreateRequest) -> TestRunResponse:
         config_snapshot=config_snapshot,
         created_at=datetime.now(timezone.utc),
     )
-    get_persistence_service().save_test_run(run_record)
+    get_persistence_service().save_test_run(run_record, user_id=user_id)
     return run_record
 
 
 @router.get("/models", summary="List Available AI Models")
-def get_available_models() -> dict[str, Any]:
+def get_available_models(current_user: User = Depends(require_current_user)) -> dict[str, Any]:
     """Return selectable LLM providers and models along with API key readiness."""
     return list_available_models()
 
 
 @router.post("/stop/{stream_id}", summary="Stop Active AgentSwarm Stream")
-def stop_test_run_stream(stream_id: str) -> dict[str, Any]:
+def stop_test_run_stream(
+    stream_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
     """Signal a running background swarm stream to wrap up cleanly before its next turn."""
+    _assert_stream_owner(stream_id, current_user.id)
     stopped = get_stream_manager().request_stop(stream_id)
     return {"stream_id": stream_id, "stop_requested": stopped}
 
 
 @router.get("/stream-state/{stream_id}", summary="Get Live Stream State")
-def get_live_stream_state(stream_id: str) -> dict[str, Any]:
+def get_live_stream_state(
+    stream_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
     """Poll current stage progress and streamed screenshot frames for an active or completed run."""
+    _assert_stream_owner(stream_id, current_user.id)
     state = get_stream_manager().get_state(stream_id)
     if state is None:
         return {
@@ -578,16 +612,20 @@ def get_live_stream_state(stream_id: str) -> dict[str, Any]:
     return state
 
 
-def _run_swarm_background(payload: TestRunCreateRequest) -> None:
+def _run_swarm_background(payload: TestRunCreateRequest, user_id: Optional[int] = None) -> None:
     try:
-        _execute_swarm_run(payload)
+        _execute_swarm_run(payload, user_id=user_id)
     except Exception as exc:
         logger.exception("[TestRuns] Background swarm run failed: %s", exc)
 
 
 @router.get("/stream/{stream_id}", summary="Stream Live Browser Screenshots (SSE)")
-async def stream_test_run(stream_id: str):
+async def stream_test_run(
+    stream_id: str,
+    current_user: User = Depends(require_current_user_media),
+):
     """Server-Sent Events endpoint streaming live agent stages and browser step screenshots."""
+    _assert_stream_owner(stream_id, current_user.id)
 
     async def _event_generator():
         stream_mgr = get_stream_manager()
@@ -624,9 +662,17 @@ async def stream_test_run(stream_id: str):
 
 
 @router.get("/videos/{filename}", summary="Serve Recorded Browser Video")
-def get_recorded_video(filename: str):
-    """Serve a Playwright-recorded .webm video artifact safely by filename."""
+def get_recorded_video(
+    filename: str,
+    current_user: User = Depends(require_current_user_media),
+):
+    """Serve a Playwright-recorded .webm video artifact owned by the signed-in user."""
     safe_name = Path(filename).name
+    owns = get_persistence_service().user_owns_video(current_user.id, safe_name) or get_stream_manager().user_owns_video(
+        current_user.id, safe_name
+    )
+    if not owns:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Video '{safe_name}' not found")
     video_path = get_trace_manager().artifacts_dir / "videos" / safe_name
     if not video_path.exists() or not video_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Video '{safe_name}' not found")
@@ -637,16 +683,28 @@ def get_recorded_video(filename: str):
 def list_test_runs(
     project_id: Optional[str] = Query(None),
     run_status: Optional[TestRunStatus] = Query(None, alias="status"),
+    current_user: User = Depends(require_current_user),
 ) -> list[TestRunResponse]:
-    """List executed swarm test runs, optionally filtered by project_id or status."""
-    raw_items = get_persistence_service().list_test_runs(project_id=project_id, status=run_status)
+    """List test runs owned by the signed-in user (lightweight, screenshots omitted)."""
+    raw_items = get_persistence_service().list_test_runs(
+        project_id=project_id,
+        status=run_status,
+        user_id=current_user.id,
+        include_media=False,
+    )
     return [TestRunResponse.model_validate(item) for item in raw_items]
 
 
 @router.post("/start", response_model=TestRunStartResponse, status_code=status.HTTP_202_ACCEPTED, summary="Start AgentSwarm Run Asynchronously")
-def start_test_run(payload: TestRunCreateRequest, background_tasks: BackgroundTasks) -> TestRunStartResponse:
+def start_test_run(
+    payload: TestRunCreateRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(require_current_user),
+) -> TestRunStartResponse:
     """Queue a LangGraph multi-agent swarm run in the background and return its SSE stream_id."""
-    resolved_url = _resolve_target_url(payload.project_id, payload.target_url)
+    resolved_url = _resolve_target_url(payload.project_id, payload.target_url, user_id=current_user.id)
+    if payload.repo_id and get_repository_service().get_repository(payload.repo_id, user_id=current_user.id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{payload.repo_id}' not found")
     resolved_provider, resolved_model = _resolve_model_choice(payload.provider, payload.model_name)
     stream_id = payload.stream_id or f"stream_{uuid4().hex[:12]}"
     get_stream_manager().init_stream(
@@ -654,8 +712,13 @@ def start_test_run(payload: TestRunCreateRequest, background_tasks: BackgroundTa
         target_url=resolved_url,
         provider=resolved_provider,
         model_name=resolved_model,
+        user_id=current_user.id,
     )
-    background_tasks.add_task(_run_swarm_background, payload.model_copy(update={"stream_id": stream_id}))
+    background_tasks.add_task(
+        _run_swarm_background,
+        payload.model_copy(update={"stream_id": stream_id}),
+        current_user.id,
+    )
     return TestRunStartResponse(
         stream_id=stream_id,
         target_url=resolved_url,
@@ -665,13 +728,19 @@ def start_test_run(payload: TestRunCreateRequest, background_tasks: BackgroundTa
 
 
 @router.post("", response_model=TestRunResponse, status_code=status.HTTP_201_CREATED, summary="Execute AgentSwarm Run")
-def create_test_run(payload: TestRunCreateRequest) -> TestRunResponse:
+def create_test_run(
+    payload: TestRunCreateRequest,
+    current_user: User = Depends(require_current_user),
+) -> TestRunResponse:
     """Launch the full LangGraph multi-agent swarm workflow and persist discovered findings."""
-    return _execute_swarm_run(payload)
+    return _execute_swarm_run(payload, user_id=current_user.id)
 
 
 @router.post("/heal-locator", summary="Synthesize Self-Healing Locator Patches")
-def quick_heal_locator(payload: QuickHealRequest) -> dict[str, Any]:
+def quick_heal_locator(
+    payload: QuickHealRequest,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
     """Standalone endpoint invoking HealingAgent to synthesize Playwright, Cypress, and Selenium patches."""
     agent = HealingAgent(provider=payload.provider, model_name=payload.model_name)
     suggestion = agent.heal_locator(
@@ -690,22 +759,42 @@ def quick_heal_locator(payload: QuickHealRequest) -> dict[str, Any]:
 
 
 @router.get("/{run_id}", response_model=TestRunResponse, summary="Get Test Run")
-def get_test_run(run_id: str) -> TestRunResponse:
-    """Retrieve complete results and artifacts of a specific test run."""
-    return _get_or_404(run_id)
+def get_test_run(
+    run_id: str,
+    current_user: User = Depends(require_current_user),
+) -> TestRunResponse:
+    """Retrieve complete results and artifacts (including screenshots) of a specific test run."""
+    return _get_or_404(run_id, current_user.id)
 
 
 @router.post("/{run_id}/rerun", response_model=TestRunResponse, status_code=status.HTTP_201_CREATED, summary="Re-run Test Run")
-def rerun_test_run(run_id: str) -> TestRunResponse:
+def rerun_test_run(
+    run_id: str,
+    current_user: User = Depends(require_current_user),
+) -> TestRunResponse:
     """Re-execute an existing test run using its saved configuration."""
-    existing = _get_or_404(run_id)
+    existing = _get_or_404(run_id, current_user.id)
     replay_payload = TestRunCreateRequest.model_validate(existing.config_snapshot)
-    return _execute_swarm_run(replay_payload)
+    return _execute_swarm_run(replay_payload, user_id=current_user.id)
+
+
+@router.delete("/{run_id}/media", summary="Delete Test Run Screenshots & Videos")
+def delete_test_run_media(
+    run_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
+    """Strip screenshots, DOM snapshots, and videos from a test run while keeping its report."""
+    _get_or_404(run_id, current_user.id)
+    result = get_persistence_service().purge_user_media(current_user.id, run_id=run_id)
+    return {"test_run_id": run_id, **result}
 
 
 @router.delete("/{run_id}", summary="Delete Test Run")
-def delete_test_run(run_id: str) -> dict[str, Any]:
-    """Delete a test run record."""
-    _get_or_404(run_id)
-    get_persistence_service().delete_test_run(run_id)
+def delete_test_run(
+    run_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
+    """Delete a test run record, its linked findings, and recorded video files."""
+    _get_or_404(run_id, current_user.id)
+    get_persistence_service().delete_test_run(run_id, user_id=current_user.id, cascade_findings=True)
     return {"deleted": True, "test_run_id": run_id}

@@ -24,6 +24,8 @@ class CodeAwareDiagnosis(BaseModel):
     inferred_accessible_name: Optional[str] = None
     code_root_cause: str
     recommended_fix: str
+    graph_hops_used: int = 0
+    graph_trace: list[str] = Field(default_factory=list)
     retrieved_chunks: list[RetrievedCodeChunk] = Field(default_factory=list)
 
 
@@ -141,11 +143,21 @@ class RepositoryDiagnosisEngine:
             )
         elif ui_chunks:
             top_ui = ui_chunks[0]
-            suspected_source_file = f"{top_ui.file_path}:{top_ui.start_line}"
             inferred_role, inferred_name = self._infer_ui_semantics_from_chunk(
                 top_ui.snippet,
                 f"{failed_selector or ''} {action_desc}",
             )
+            if not (inferred_role and inferred_name):
+                for candidate_ui in ui_chunks[1:]:
+                    cand_role, cand_name = self._infer_ui_semantics_from_chunk(
+                        candidate_ui.snippet,
+                        f"{failed_selector or ''} {action_desc}",
+                    )
+                    if cand_role and cand_name:
+                        top_ui = candidate_ui
+                        inferred_role, inferred_name = cand_role, cand_name
+                        break
+            suspected_source_file = f"{top_ui.file_path}:{top_ui.start_line}"
             if failed_selector and failed_selector not in top_ui.snippet:
                 sem_desc = (
                     f"role='{inferred_role}', accessible name='{inferred_name}'"
@@ -182,6 +194,13 @@ class RepositoryDiagnosisEngine:
             code_root_cause = "No matching indexed repository chunks found for this failure."
             recommended_fix = "Index the connected repository or rely on live DOM accessibility tree for healing."
 
+        graph_hops_used = max((ch.graph_hops or 0 for ch in chunks), default=0)
+        graph_trace = [
+            f"[{ch.chunk_type}] {ch.file_path} ({ch.graph_hops}-hop via {' -> '.join(ch.graph_path)})"
+            for ch in chunks
+            if ch.graph_hops
+        ]
+
         return CodeAwareDiagnosis(
             failure_id=failure_id,
             repo_id=repo_id,
@@ -193,6 +212,8 @@ class RepositoryDiagnosisEngine:
             inferred_accessible_name=inferred_name,
             code_root_cause=code_root_cause,
             recommended_fix=recommended_fix,
+            graph_hops_used=graph_hops_used,
+            graph_trace=graph_trace,
             retrieved_chunks=chunks,
         )
 
@@ -205,6 +226,8 @@ class RepositoryDiagnosisEngine:
             f"Target Test File: {diag.target_test_file or 'N/A'}",
             f"Suspected Source File: {diag.suspected_source_file or 'N/A'}",
         ]
+        if diag.graph_trace:
+            lines.append(f"Graph Traversal: {'; '.join(diag.graph_trace[:4])}")
         if diag.inferred_aria_role or diag.inferred_accessible_name:
             lines.append(
                 f"Component ARIA Hint: role={diag.inferred_aria_role or 'N/A'}, "

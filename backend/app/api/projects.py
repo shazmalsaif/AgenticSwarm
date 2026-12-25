@@ -5,13 +5,15 @@ from threading import Lock
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..agent.persona_agent import PersonaAgent
 from ..agent.planner_agent import PlannerAgent
-from ..services.llm_service import list_available_models
 from ..browser.playwright_runner import PlaywrightRunner
+from ..database.models import User
+from ..dependencies import require_current_user
+from ..services.llm_service import list_available_models
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
 
@@ -75,20 +77,15 @@ class ProjectPlanPreviewResponse(BaseModel):
 
 
 _STORE_LOCK = Lock()
-_NOW = datetime.now(timezone.utc)
-_PROJECTS: dict[str, ProjectResponse] = {
-    "proj-staging-demo": ProjectResponse(
-        id="proj-staging-demo",
-        name="Nexus Store Staging",
-        target_url="https://staging.store.nexus",
-        description="Default staging e-commerce sandbox for autonomous E2E checkout verification.",
-        environment="staging",
-        default_framework="playwright",
-        status="active",
-        created_at=_NOW,
-        updated_at=_NOW,
-    )
-}
+_PROJECTS_BY_USER: dict[int, dict[str, ProjectResponse]] = {}
+
+
+def get_user_project(user_id: Optional[int], project_id: Optional[str]) -> Optional[ProjectResponse]:
+    """Return a project owned by user_id, or None."""
+    if user_id is None or not project_id:
+        return None
+    with _STORE_LOCK:
+        return (_PROJECTS_BY_USER.get(user_id) or {}).get(project_id)
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -98,9 +95,8 @@ def _normalize_url(raw_url: str) -> str:
     return url
 
 
-def _get_or_404(project_id: str) -> ProjectResponse:
-    with _STORE_LOCK:
-        project = _PROJECTS.get(project_id)
+def _get_or_404(project_id: str, user_id: int) -> ProjectResponse:
+    project = get_user_project(user_id, project_id)
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{project_id}' not found")
     return project
@@ -110,10 +106,11 @@ def _get_or_404(project_id: str) -> ProjectResponse:
 def list_projects(
     environment: Optional[Literal["staging", "preview", "local", "production"]] = Query(None),
     project_status: Optional[Literal["active", "paused", "archived"]] = Query(None, alias="status"),
+    current_user: User = Depends(require_current_user),
 ) -> list[ProjectResponse]:
-    """List registered projects, optionally filtered by environment or status."""
+    """List projects owned by the signed-in user."""
     with _STORE_LOCK:
-        items = list(_PROJECTS.values())
+        items = list((_PROJECTS_BY_USER.get(current_user.id) or {}).values())
     if environment:
         items = [p for p in items if p.environment == environment]
     if project_status:
@@ -122,8 +119,11 @@ def list_projects(
 
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED, summary="Create Project")
-def create_project(payload: ProjectCreate) -> ProjectResponse:
-    """Create a new target application project."""
+def create_project(
+    payload: ProjectCreate,
+    current_user: User = Depends(require_current_user),
+) -> ProjectResponse:
+    """Create a new target application project for the signed-in user."""
     now = datetime.now(timezone.utc)
     project = ProjectResponse(
         id=f"proj-{uuid4().hex[:8]}",
@@ -137,20 +137,27 @@ def create_project(payload: ProjectCreate) -> ProjectResponse:
         updated_at=now,
     )
     with _STORE_LOCK:
-        _PROJECTS[project.id] = project
+        _PROJECTS_BY_USER.setdefault(current_user.id, {})[project.id] = project
     return project
 
 
 @router.get("/{project_id}", response_model=ProjectResponse, summary="Get Project")
-def get_project(project_id: str) -> ProjectResponse:
-    """Fetch a single project by its ID."""
-    return _get_or_404(project_id)
+def get_project(
+    project_id: str,
+    current_user: User = Depends(require_current_user),
+) -> ProjectResponse:
+    """Fetch a single project owned by the signed-in user."""
+    return _get_or_404(project_id, current_user.id)
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse, summary="Update Project")
-def update_project(project_id: str, payload: ProjectUpdate) -> ProjectResponse:
+def update_project(
+    project_id: str,
+    payload: ProjectUpdate,
+    current_user: User = Depends(require_current_user),
+) -> ProjectResponse:
     """Update project configuration fields."""
-    existing = _get_or_404(project_id)
+    existing = _get_or_404(project_id, current_user.id)
     updates = payload.model_dump(exclude_unset=True)
     if "target_url" in updates and updates["target_url"]:
         updates["target_url"] = _normalize_url(updates["target_url"])
@@ -160,16 +167,19 @@ def update_project(project_id: str, payload: ProjectUpdate) -> ProjectResponse:
 
     updated = existing.model_copy(update=updates)
     with _STORE_LOCK:
-        _PROJECTS[project_id] = updated
+        _PROJECTS_BY_USER.setdefault(current_user.id, {})[project_id] = updated
     return updated
 
 
 @router.delete("/{project_id}", summary="Delete Project")
-def delete_project(project_id: str) -> dict[str, Any]:
-    """Delete a project by ID."""
-    _get_or_404(project_id)
+def delete_project(
+    project_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
+    """Delete a project owned by the signed-in user."""
+    _get_or_404(project_id, current_user.id)
     with _STORE_LOCK:
-        _PROJECTS.pop(project_id, None)
+        (_PROJECTS_BY_USER.get(current_user.id) or {}).pop(project_id, None)
     return {"deleted": True, "project_id": project_id}
 
 
@@ -181,9 +191,10 @@ def delete_project(project_id: str) -> dict[str, Any]:
 def generate_project_plan(
     project_id: str,
     payload: Optional[ProjectPlanPreviewRequest] = Body(default=None),
+    current_user: User = Depends(require_current_user),
 ) -> ProjectPlanPreviewResponse:
     """Invoke PlannerAgent and PersonaAgent to generate a test strategy preview for the project."""
-    project = _get_or_404(project_id)
+    project = _get_or_404(project_id, current_user.id)
     opts = payload or ProjectPlanPreviewRequest()
 
     catalog = list_available_models()

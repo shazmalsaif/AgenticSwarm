@@ -65,20 +65,28 @@ class RepositoryService:
     def persistence(self) -> PersistenceService:
         return self._persistence
 
-    def list_repositories(self, project_id: Optional[str] = None) -> list[dict[str, Any]]:
-        return self._persistence.list_repositories(project_id=project_id)
+    def list_repositories(
+        self,
+        project_id: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        return self._persistence.list_repositories(project_id=project_id, user_id=user_id)
 
-    def get_repository(self, repo_id: str) -> Optional[dict[str, Any]]:
-        return self._persistence.get_repository(repo_id)
+    def get_repository(self, repo_id: str, user_id: Optional[int] = None) -> Optional[dict[str, Any]]:
+        return self._persistence.get_repository(repo_id, user_id=user_id)
 
-    def get_active_repo_for_project(self, project_id: Optional[str]) -> Optional[dict[str, Any]]:
-        repos = self.list_repositories(project_id=project_id)
+    def get_active_repo_for_project(
+        self,
+        project_id: Optional[str],
+        user_id: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        repos = self.list_repositories(project_id=project_id, user_id=user_id)
         for r in repos:
             if (r.get("index_summary") or {}).get("indexed"):
                 return r
         if project_id:
-            # Also check any globally indexed repo if user connected without matching project_id
-            for r in self.list_repositories(project_id=None):
+            # Also check any indexed repo owned by the same user if connected without matching project_id
+            for r in self.list_repositories(project_id=None, user_id=user_id):
                 if (r.get("index_summary") or {}).get("indexed"):
                     return r
         return None
@@ -87,7 +95,8 @@ class RepositoryService:
         self,
         *,
         repo_url: str,
-        project_id: Optional[str] = "proj-staging-demo",
+        project_id: Optional[str] = None,
+        user_id: Optional[int] = None,
         branch: str = "main",
         framework: Literal["playwright", "cypress", "selenium"] = "playwright",
         test_directory: str = "e2e",
@@ -96,6 +105,7 @@ class RepositoryService:
         now = datetime.now(timezone.utc)
         record = {
             "id": f"repo-{uuid4().hex[:8]}",
+            "user_id": user_id,
             "project_id": project_id,
             "repo_url": repo_url.strip(),
             "branch": branch.strip() or "main",
@@ -110,34 +120,42 @@ class RepositoryService:
                 "indexed_files": [],
                 "detected_selectors": [],
                 "detected_selectors_count": 0,
+                "graph_nodes_count": 0,
+                "graph_edges_count": 0,
                 "storage_backend": self._persistence.storage_backend_name(),
                 "index_notes": "Not indexed yet",
             },
             "created_at": now,
             "updated_at": now,
         }
-        return self._persistence.save_repository(record)
+        return self._persistence.save_repository(record, user_id=user_id)
 
-    def update_repository(self, repo_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
-        existing = self.get_repository(repo_id)
+    def update_repository(
+        self,
+        repo_id: str,
+        updates: dict[str, Any],
+        user_id: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        existing = self.get_repository(repo_id, user_id=user_id)
         if not existing:
             return None
         merged = {**existing, **updates, "updated_at": datetime.now(timezone.utc)}
-        return self._persistence.save_repository(merged)
+        return self._persistence.save_repository(merged, user_id=user_id)
 
-    def disconnect_repository(self, repo_id: str) -> bool:
-        return self._persistence.delete_repository(repo_id)
+    def disconnect_repository(self, repo_id: str, user_id: Optional[int] = None) -> bool:
+        return self._persistence.delete_repository(repo_id, user_id=user_id)
 
     def index_repository(
         self,
         repo_id: str,
         *,
+        user_id: Optional[int] = None,
         inline_files: Optional[list[dict[str, str]]] = None,
         test_files: Optional[list[str]] = None,
         selectors_hint: Optional[list[str]] = None,
         max_files: int = 45,
     ) -> tuple[dict[str, Any], IndexResult]:
-        repo = self.get_repository(repo_id)
+        repo = self.get_repository(repo_id, user_id=user_id)
         if not repo:
             raise KeyError(f"Repository '{repo_id}' not found")
 
@@ -176,11 +194,14 @@ class RepositoryService:
             "indexed_files": idx_result.indexed_files,
             "detected_selectors": idx_result.detected_selectors[:30],
             "detected_selectors_count": idx_result.detected_selectors_count,
+            "graph_nodes_count": idx_result.graph_nodes_count,
+            "graph_edges_count": idx_result.graph_edges_count,
             "storage_backend": idx_result.storage_backend,
             "index_notes": idx_result.notes,
         }
         updated_repo = self._persistence.save_repository(
-            {**repo, "index_summary": summary, "updated_at": now}
+            {**repo, "index_summary": summary, "updated_at": now},
+            user_id=user_id,
         )
         return updated_repo, idx_result
 
@@ -195,6 +216,8 @@ class RepositoryService:
         error_message: Optional[str] = None,
         chunk_types: Optional[list[str]] = None,
         top_k: int = 6,
+        use_graph_expansion: bool = True,
+        max_graph_hops: int = 3,
     ) -> list[RetrievedCodeChunk]:
         return self._retriever.retrieve(
             repo_id=repo_id,
@@ -205,6 +228,8 @@ class RepositoryService:
             error_message=error_message,
             chunk_types=chunk_types,
             top_k=top_k,
+            use_graph_expansion=use_graph_expansion,
+            max_graph_hops=max_graph_hops,
         )
 
     def diagnose_failure(
@@ -223,6 +248,7 @@ class RepositoryService:
         self,
         repo_id: str,
         *,
+        user_id: Optional[int] = None,
         failed_selector: str,
         healed_selector: Optional[str] = None,
         file_path: Optional[str] = None,
@@ -231,7 +257,7 @@ class RepositoryService:
         provider: Optional[str] = None,
         model_name: Optional[str] = None,
     ) -> dict[str, Any]:
-        repo = self.get_repository(repo_id)
+        repo = self.get_repository(repo_id, user_id=user_id)
         if not repo:
             raise KeyError(f"Repository '{repo_id}' not found")
 
@@ -322,6 +348,7 @@ class RepositoryService:
         self,
         repo_id: str,
         *,
+        user_id: Optional[int] = None,
         failed_selector: str,
         healed_selector: Optional[str] = None,
         file_path: Optional[str] = None,
@@ -330,6 +357,7 @@ class RepositoryService:
     ) -> dict[str, Any]:
         preview = self.build_pr_preview(
             repo_id=repo_id,
+            user_id=user_id,
             failed_selector=failed_selector,
             healed_selector=healed_selector,
             file_path=file_path,

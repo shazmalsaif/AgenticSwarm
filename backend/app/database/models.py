@@ -24,6 +24,7 @@ class RepositoryRecord(Base):
     __tablename__ = "repositories"
 
     id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=True)
     project_id = Column(String(64), index=True, nullable=True)
     repo_url = Column(String(1024), nullable=False)
     branch = Column(String(120), nullable=False, default="main")
@@ -54,12 +55,25 @@ class CodeChunkRecord(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class CodeGraphRecord(Base):
+    """Persisted directed code knowledge graph (JSON/JSONB) for Graph RAG traversal."""
+
+    __tablename__ = "code_graphs"
+
+    repo_id = Column(String(64), primary_key=True, index=True)
+    node_count = Column(Integer, nullable=False, default=0)
+    edge_count = Column(Integer, nullable=False, default=0)
+    graph_json = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 class TestRunRecord(Base):
     """Persisted AgentSwarm test execution artifact."""
 
     __tablename__ = "test_runs"
 
     id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=True)
     project_id = Column(String(64), index=True, nullable=True)
     target_url = Column(String(1024), nullable=False)
     status = Column(String(32), index=True, nullable=False)
@@ -75,6 +89,7 @@ class FindingRecord(Base):
     __tablename__ = "findings"
 
     id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=True)
     project_id = Column(String(64), index=True, nullable=True)
     test_run_id = Column(String(64), index=True, nullable=True)
     category = Column(String(64), index=True, nullable=False)

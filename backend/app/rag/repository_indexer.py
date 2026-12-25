@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 from ..services.persistence_service import PersistenceService, get_persistence_service
+from .code_graph import CodeGraphBuilder
 
 ChunkType = Literal["test_spec", "ui_component", "api_route", "source"]
 
@@ -136,6 +137,8 @@ class IndexResult(BaseModel):
     total_chunks: int
     detected_selectors: list[str] = Field(default_factory=list)
     detected_selectors_count: int = 0
+    graph_nodes_count: int = 0
+    graph_edges_count: int = 0
     storage_backend: str = "memory"
     indexed_at: datetime
     notes: str = ""
@@ -281,6 +284,7 @@ class RepositoryIndexer:
     ) -> IndexResult:
         all_chunks: list[IndexedChunk] = []
         indexed_paths: list[str] = []
+        normalized_files: list[tuple[str, str]] = []
         all_selectors: list[str] = []
         seen_selectors: set[str] = set()
 
@@ -293,6 +297,7 @@ class RepositoryIndexer:
             if not file_chunks:
                 continue
             indexed_paths.append(clean_path)
+            normalized_files.append((clean_path, src.content))
             all_chunks.extend(file_chunks)
             for ch in file_chunks:
                 for sel in ch.selectors:
@@ -304,6 +309,12 @@ class RepositoryIndexer:
             repo_id=repo_id,
             chunks=[c.model_dump() for c in all_chunks],
         )
+        code_graph = CodeGraphBuilder.build(
+            repo_id=repo_id,
+            files=normalized_files,
+            chunks=all_chunks,
+        )
+        self._persistence.save_repo_graph(repo_id, code_graph.model_dump(mode="json"))
         now = datetime.now(timezone.utc)
         return IndexResult(
             repo_id=repo_id,
@@ -312,10 +323,14 @@ class RepositoryIndexer:
             total_chunks=len(all_chunks),
             detected_selectors=all_selectors[:100],
             detected_selectors_count=len(all_selectors),
+            graph_nodes_count=code_graph.node_count,
+            graph_edges_count=code_graph.edge_count,
             storage_backend=backend_used,
             indexed_at=now,
             notes=(
                 f"Indexed {len(indexed_paths)} file(s) into {len(all_chunks)} hybrid RAG chunk(s) "
-                f"({len(all_selectors)} UI selector(s) extracted; store={backend_used})."
+                f"({len(all_selectors)} UI selector(s); "
+                f"graph={code_graph.node_count} nodes/{code_graph.edge_count} edges; "
+                f"store={backend_used})."
             ),
         )

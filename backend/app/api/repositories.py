@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from ..database.models import User
+from ..dependencies import require_current_user
 from ..rag.code_retriever import RetrievedCodeChunk
 from ..rag.diagnosis import CodeAwareDiagnosis
 from ..rag.repository_indexer import SourceFileInput
@@ -17,7 +19,7 @@ router = APIRouter(prefix="/api/repositories", tags=["Repositories"])
 class RepositoryConnectRequest(BaseModel):
     """Payload to connect a Git repository for Hybrid Code-Aware RAG indexing and PR previews."""
 
-    project_id: Optional[str] = Field("proj-staging-demo", description="Associated AgentSwarm project ID")
+    project_id: Optional[str] = Field(None, description="Associated AgentSwarm project ID")
     repo_url: str = Field(..., min_length=2, description="GitHub repository URL (e.g., https://github.com/org/repo)")
     branch: str = Field("main", min_length=1, max_length=120)
     framework: Literal["playwright", "cypress", "selenium"] = "playwright"
@@ -44,6 +46,8 @@ class RepositoryIndexSummary(BaseModel):
     indexed_files: list[str] = Field(default_factory=list)
     detected_selectors: list[str] = Field(default_factory=list)
     detected_selectors_count: int = 0
+    graph_nodes_count: int = 0
+    graph_edges_count: int = 0
     storage_backend: str = "memory"
     index_notes: str = "Not indexed yet"
 
@@ -85,6 +89,8 @@ class CodeRetrieveRequest(BaseModel):
     error_message: Optional[str] = None
     chunk_types: Optional[list[Literal["test_spec", "ui_component", "api_route", "source"]]] = None
     top_k: int = Field(6, ge=1, le=25)
+    use_graph_expansion: bool = Field(True, description="Expand matches across the repository code graph")
+    max_graph_hops: int = Field(3, ge=0, le=5, description="Maximum file-to-file graph traversal hops")
 
 
 class RepositoryDiagnoseRequest(BaseModel):
@@ -140,17 +146,20 @@ class CreatePullRequestRequest(PullRequestPreviewRequest):
     human_approved: bool = Field(False, description="Must be True to authorize opening a GitHub Pull Request")
 
 
-def _get_or_404(repo_id: str) -> RepositoryResponse:
-    record = get_repository_service().get_repository(repo_id)
+def _get_or_404(repo_id: str, user_id: int) -> RepositoryResponse:
+    record = get_repository_service().get_repository(repo_id, user_id=user_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
     return RepositoryResponse.model_validate(record)
 
 
 @router.get("", response_model=list[RepositoryResponse], summary="List Connected Repositories")
-def list_repositories(project_id: Optional[str] = Query(None)) -> list[RepositoryResponse]:
-    """List all connected repositories, optionally filtered by project_id."""
-    rows = get_repository_service().list_repositories(project_id=project_id)
+def list_repositories(
+    project_id: Optional[str] = Query(None),
+    current_user: User = Depends(require_current_user),
+) -> list[RepositoryResponse]:
+    """List repositories owned by the signed-in user."""
+    rows = get_repository_service().list_repositories(project_id=project_id, user_id=current_user.id)
     return [RepositoryResponse.model_validate(r) for r in rows]
 
 
@@ -160,11 +169,15 @@ def list_repositories(project_id: Optional[str] = Query(None)) -> list[Repositor
     status_code=status.HTTP_201_CREATED,
     summary="Connect Repository",
 )
-def connect_repository(payload: RepositoryConnectRequest) -> RepositoryResponse:
-    """Connect a Git repository to an AgentSwarm project."""
+def connect_repository(
+    payload: RepositoryConnectRequest,
+    current_user: User = Depends(require_current_user),
+) -> RepositoryResponse:
+    """Connect a Git repository to the signed-in user's workspace."""
     created = get_repository_service().connect_repository(
         repo_url=payload.repo_url,
         project_id=payload.project_id,
+        user_id=current_user.id,
         branch=payload.branch,
         framework=payload.framework,
         test_directory=payload.test_directory,
@@ -174,25 +187,35 @@ def connect_repository(payload: RepositoryConnectRequest) -> RepositoryResponse:
 
 
 @router.get("/{repo_id}", response_model=RepositoryResponse, summary="Get Repository")
-def get_repository(repo_id: str) -> RepositoryResponse:
+def get_repository(
+    repo_id: str,
+    current_user: User = Depends(require_current_user),
+) -> RepositoryResponse:
     """Retrieve repository metadata and current RAG indexing summary."""
-    return _get_or_404(repo_id)
+    return _get_or_404(repo_id, current_user.id)
 
 
 @router.patch("/{repo_id}", response_model=RepositoryResponse, summary="Update Repository")
-def update_repository(repo_id: str, payload: RepositoryUpdateRequest) -> RepositoryResponse:
+def update_repository(
+    repo_id: str,
+    payload: RepositoryUpdateRequest,
+    current_user: User = Depends(require_current_user),
+) -> RepositoryResponse:
     """Update repository branch, framework, test directory, or PR preferences."""
     updates = payload.model_dump(exclude_unset=True)
-    updated = get_repository_service().update_repository(repo_id, updates)
+    updated = get_repository_service().update_repository(repo_id, updates, user_id=current_user.id)
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
     return RepositoryResponse.model_validate(updated)
 
 
 @router.delete("/{repo_id}", summary="Disconnect Repository")
-def disconnect_repository(repo_id: str) -> dict[str, Any]:
+def disconnect_repository(
+    repo_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
     """Disconnect and remove a repository record and its indexed RAG chunks."""
-    if not get_repository_service().disconnect_repository(repo_id):
+    if not get_repository_service().disconnect_repository(repo_id, user_id=current_user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Repository '{repo_id}' not found")
     return {"deleted": True, "repository_id": repo_id}
 
@@ -201,13 +224,15 @@ def disconnect_repository(repo_id: str) -> dict[str, Any]:
 def index_repository(
     repo_id: str,
     payload: Optional[RepositoryIndexRequest] = Body(default=None),
+    current_user: User = Depends(require_current_user),
 ) -> RepositoryResponse:
     """Fetch and index repository test & UI/API files into hybrid RAG chunks."""
-    _get_or_404(repo_id)
+    _get_or_404(repo_id, current_user.id)
     req = payload or RepositoryIndexRequest()
     inline = [f.model_dump() for f in req.inline_files] if req.inline_files else None
     updated_repo, _ = get_repository_service().index_repository(
         repo_id=repo_id,
+        user_id=current_user.id,
         inline_files=inline,
         test_files=req.test_files,
         selectors_hint=req.selectors_hint,
@@ -221,9 +246,13 @@ def index_repository(
     response_model=list[RetrievedCodeChunk],
     summary="Retrieve Relevant Code Chunks (Hybrid RAG)",
 )
-def retrieve_repository_code(repo_id: str, payload: CodeRetrieveRequest) -> list[RetrievedCodeChunk]:
+def retrieve_repository_code(
+    repo_id: str,
+    payload: CodeRetrieveRequest,
+    current_user: User = Depends(require_current_user),
+) -> list[RetrievedCodeChunk]:
     """Retrieve ranked test-spec and application source chunks matching a selector, URL, or query."""
-    _get_or_404(repo_id)
+    _get_or_404(repo_id, current_user.id)
     return get_repository_service().retrieve_code(
         repo_id=repo_id,
         query=payload.query,
@@ -233,6 +262,8 @@ def retrieve_repository_code(repo_id: str, payload: CodeRetrieveRequest) -> list
         error_message=payload.error_message,
         chunk_types=list(payload.chunk_types) if payload.chunk_types else None,
         top_k=payload.top_k,
+        use_graph_expansion=payload.use_graph_expansion,
+        max_graph_hops=payload.max_graph_hops,
     )
 
 
@@ -241,9 +272,13 @@ def retrieve_repository_code(repo_id: str, payload: CodeRetrieveRequest) -> list
     response_model=CodeAwareDiagnosis,
     summary="Run Repository-Aware Failure Diagnosis",
 )
-def diagnose_with_repository(repo_id: str, payload: RepositoryDiagnoseRequest) -> CodeAwareDiagnosis:
+def diagnose_with_repository(
+    repo_id: str,
+    payload: RepositoryDiagnoseRequest,
+    current_user: User = Depends(require_current_user),
+) -> CodeAwareDiagnosis:
     """Fuse failure evidence with retrieved repository chunks to pinpoint source & test spec lines."""
-    _get_or_404(repo_id)
+    _get_or_404(repo_id, current_user.id)
     return get_repository_service().diagnose_failure(
         repo_id=repo_id,
         evidence=payload.model_dump(),
@@ -256,11 +291,16 @@ def diagnose_with_repository(repo_id: str, payload: RepositoryDiagnoseRequest) -
     response_model=PullRequestPreviewResponse,
     summary="Generate Self-Healing Pull Request Preview",
 )
-def generate_pr_preview(repo_id: str, payload: PullRequestPreviewRequest) -> PullRequestPreviewResponse:
+def generate_pr_preview(
+    repo_id: str,
+    payload: PullRequestPreviewRequest,
+    current_user: User = Depends(require_current_user),
+) -> PullRequestPreviewResponse:
     """Generate a line-accurate unified git diff and PR draft gated on human approval."""
-    _get_or_404(repo_id)
+    _get_or_404(repo_id, current_user.id)
     preview = get_repository_service().build_pr_preview(
         repo_id=repo_id,
+        user_id=current_user.id,
         failed_selector=payload.failed_selector,
         healed_selector=payload.healed_selector,
         file_path=payload.file_path,
@@ -276,12 +316,17 @@ def generate_pr_preview(repo_id: str, payload: PullRequestPreviewRequest) -> Pul
     "/{repo_id}/pull-requests",
     summary="Open Human-Approved GitHub Pull Request",
 )
-def create_pull_request(repo_id: str, payload: CreatePullRequestRequest) -> dict[str, Any]:
+def create_pull_request(
+    repo_id: str,
+    payload: CreatePullRequestRequest,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
     """Open a real GitHub Pull Request once explicitly approved (`human_approved=True`)."""
-    _get_or_404(repo_id)
+    _get_or_404(repo_id, current_user.id)
     try:
         return get_repository_service().create_approved_pull_request(
             repo_id=repo_id,
+            user_id=current_user.id,
             failed_selector=payload.failed_selector,
             healed_selector=payload.healed_selector,
             file_path=payload.file_path,

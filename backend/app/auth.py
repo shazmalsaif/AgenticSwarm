@@ -4,7 +4,7 @@ import hmac
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import jwt
-from app.config import settings
+from .config import settings
 
 def hash_password(password: str) -> str:
     """

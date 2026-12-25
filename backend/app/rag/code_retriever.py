@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field
 
 from ..services.persistence_service import PersistenceService, get_persistence_service
+from .code_graph import CodeGraph
 from .repository_indexer import ChunkType, compute_code_embedding, split_code_tokens
 
 _STOPWORDS = {
@@ -54,6 +55,9 @@ class RetrievedCodeChunk(BaseModel):
     score: float
     vector_score: float = 0.0
     lexical_score: float = 0.0
+    graph_score: float = 0.0
+    graph_hops: Optional[int] = None
+    graph_path: list[str] = Field(default_factory=list)
     matched_terms: list[str] = Field(default_factory=list)
     selectors: list[str] = Field(default_factory=list)
     symbols: list[str] = Field(default_factory=list)
@@ -82,16 +86,14 @@ class CodeRetriever:
         error_message: Optional[str] = None,
         chunk_types: Optional[list[str]] = None,
         top_k: int = 6,
+        use_graph_expansion: bool = True,
+        max_graph_hops: int = 3,
     ) -> list[RetrievedCodeChunk]:
         chunks = self._persistence.get_repo_chunks(repo_id)
         if not chunks:
             return []
 
-        if chunk_types:
-            allowed = set(chunk_types)
-            chunks = [c for c in chunks if c.get("chunk_type") in allowed]
-            if not chunks:
-                return []
+        allowed_types = set(chunk_types) if chunk_types else None
 
         url_path = ""
         if target_url:
@@ -177,6 +179,55 @@ class CodeRetriever:
             )
 
         scored.sort(key=lambda item: (item.score, item.lexical_score, item.vector_score), reverse=True)
+
+        if use_graph_expansion and max_graph_hops > 0:
+            graph_data = self._persistence.get_repo_graph(repo_id)
+            if graph_data:
+                try:
+                    code_graph = CodeGraph.model_validate(graph_data)
+                except Exception:
+                    code_graph = None
+
+                if code_graph and code_graph.edges:
+                    seed_files: list[str] = []
+                    for item in scored:
+                        if item.score >= 0.45 and item.file_path not in seed_files:
+                            seed_files.append(item.file_path)
+                        if len(seed_files) >= 2:
+                            break
+                    if not seed_files and scored:
+                        seed_files.append(scored[0].file_path)
+
+                    expansions = code_graph.expand(
+                        seed_files=seed_files,
+                        seed_url=target_url,
+                        seed_selector=failed_selector,
+                        max_hops=max_graph_hops,
+                        max_neighbors=max(top_k * 2, 10),
+                    )
+                    best_by_file: dict[str, RetrievedCodeChunk] = {}
+                    for item in scored:
+                        prev = best_by_file.get(item.file_path)
+                        if prev is None or item.score > prev.score:
+                            best_by_file[item.file_path] = item
+
+                    for exp in expansions:
+                        target_chunk = best_by_file.get(exp.file_path)
+                        if target_chunk is None:
+                            continue
+                        boosted = min(0.84, max(target_chunk.score, exp.graph_score + 0.15 * target_chunk.score))
+                        target_chunk.score = round(boosted, 4)
+                        target_chunk.graph_score = round(exp.graph_score, 4)
+                        target_chunk.graph_hops = exp.hop_distance
+                        target_chunk.graph_path = list(exp.via_edges)
+
+                    scored.sort(
+                        key=lambda item: (item.score, item.lexical_score, item.graph_score, item.vector_score),
+                        reverse=True,
+                    )
+
+        if allowed_types is not None:
+            scored = [item for item in scored if item.chunk_type in allowed_types]
         return scored[: max(1, top_k)]
 
     def find_exact_selector_line(

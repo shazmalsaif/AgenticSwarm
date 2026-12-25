@@ -4,11 +4,13 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..agent.healing_agent import BrokenLocatorContext, HealingAgent
 from ..agent.triage_agent import FailureEvidence, TriageAgent
+from ..database.models import User
+from ..dependencies import require_current_user
 from ..services.persistence_service import get_persistence_service
 from ..services.repository_service import get_repository_service
 
@@ -30,7 +32,7 @@ FindingStatus = Literal["open", "healed", "acknowledged", "ignored", "resolved"]
 class FindingCreateRequest(BaseModel):
     """Payload to ingest failure telemetry, triage root cause, and optionally synthesize locator patches."""
 
-    project_id: Optional[str] = Field("proj-staging-demo", description="Associated project ID")
+    project_id: Optional[str] = Field(None, description="Associated project ID")
     repo_id: Optional[str] = Field(None, description="Optional connected repository ID for RAG diagnosis")
     test_run_id: Optional[str] = Field(None, description="Associated test run ID if part of a run")
     scenario_id: Optional[str] = None
@@ -95,6 +97,7 @@ class FindingResponse(BaseModel):
     network_failures: list[str] = Field(default_factory=list)
     dom_excerpt: Optional[str] = None
     screenshot_b64: Optional[str] = None
+    has_screenshot: bool = False
     blocking_overlay: Optional[str] = None
     action_description: Optional[str] = None
     healing_patch: Optional[dict[str, Any]] = None
@@ -104,8 +107,8 @@ class FindingResponse(BaseModel):
     updated_at: datetime
 
 
-def _get_or_404(finding_id: str) -> FindingResponse:
-    record = get_persistence_service().get_finding(finding_id)
+def _get_or_404(finding_id: str, user_id: int) -> FindingResponse:
+    record = get_persistence_service().get_finding(finding_id, user_id=user_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Finding '{finding_id}' not found")
     return FindingResponse.model_validate(record)
@@ -114,6 +117,7 @@ def _get_or_404(finding_id: str) -> FindingResponse:
 def record_finding_from_run(
     evidence: FailureEvidence | dict[str, Any],
     *,
+    user_id: Optional[int] = None,
     project_id: Optional[str] = None,
     repo_id: Optional[str] = None,
     test_run_id: Optional[str] = None,
@@ -128,7 +132,7 @@ def record_finding_from_run(
     repo_svc = get_repository_service()
     effective_repo_id = repo_id or ev.repo_id
     if not effective_repo_id:
-        active_repo = repo_svc.get_active_repo_for_project(project_id)
+        active_repo = repo_svc.get_active_repo_for_project(project_id, user_id=user_id)
         if active_repo:
             effective_repo_id = str(active_repo["id"])
 
@@ -189,6 +193,7 @@ def record_finding_from_run(
         network_failures=list(ev.network_failures),
         dom_excerpt=ev.dom_excerpt,
         screenshot_b64=ev.screenshot_b64,
+        has_screenshot=bool(ev.screenshot_b64),
         blocking_overlay=ev.blocking_overlay,
         action_description=ev.action_description,
         healing_patch=resolved_patch,
@@ -197,7 +202,7 @@ def record_finding_from_run(
         created_at=now,
         updated_at=now,
     )
-    get_persistence_service().save_finding(finding)
+    get_persistence_service().save_finding(finding, user_id=user_id)
     return finding
 
 
@@ -209,8 +214,9 @@ def list_findings(
     category: Optional[FindingCategory] = Query(None),
     finding_status: Optional[FindingStatus] = Query(None, alias="status"),
     needs_healing: Optional[bool] = Query(None),
+    current_user: User = Depends(require_current_user),
 ) -> list[FindingResponse]:
-    """List triaged QA findings with optional multi-field filters."""
+    """List triaged QA findings owned by the signed-in user (lightweight, screenshots omitted)."""
     rows = get_persistence_service().list_findings(
         test_run_id=test_run_id,
         project_id=project_id,
@@ -218,12 +224,17 @@ def list_findings(
         category=category,
         status=finding_status,
         needs_healing=needs_healing,
+        user_id=current_user.id,
+        include_media=False,
     )
     return [FindingResponse.model_validate(f) for f in rows]
 
 
 @router.post("", response_model=FindingResponse, status_code=status.HTTP_201_CREATED, summary="Triage & Record Finding")
-def create_finding(payload: FindingCreateRequest) -> FindingResponse:
+def create_finding(
+    payload: FindingCreateRequest,
+    current_user: User = Depends(require_current_user),
+) -> FindingResponse:
     """Ingest failure evidence, classify root cause via TriageAgent (+ RAG), and synthesize healing patches."""
     evidence = FailureEvidence(
         scenario_id=payload.scenario_id,
@@ -243,6 +254,7 @@ def create_finding(payload: FindingCreateRequest) -> FindingResponse:
     )
     return record_finding_from_run(
         evidence,
+        user_id=current_user.id,
         project_id=payload.project_id,
         repo_id=payload.repo_id,
         test_run_id=payload.test_run_id,
@@ -250,15 +262,22 @@ def create_finding(payload: FindingCreateRequest) -> FindingResponse:
 
 
 @router.get("/{finding_id}", response_model=FindingResponse, summary="Get Finding Details")
-def get_finding(finding_id: str) -> FindingResponse:
-    """Retrieve a single finding including diagnosis metadata and framework healing snippets."""
-    return _get_or_404(finding_id)
+def get_finding(
+    finding_id: str,
+    current_user: User = Depends(require_current_user),
+) -> FindingResponse:
+    """Retrieve a single finding including full screenshot, DOM excerpt, and healing snippets."""
+    return _get_or_404(finding_id, current_user.id)
 
 
 @router.patch("/{finding_id}", response_model=FindingResponse, summary="Update Finding Status")
-def update_finding_status(finding_id: str, payload: FindingStatusUpdate) -> FindingResponse:
+def update_finding_status(
+    finding_id: str,
+    payload: FindingStatusUpdate,
+    current_user: User = Depends(require_current_user),
+) -> FindingResponse:
     """Update a finding's workflow status and optional resolution notes."""
-    existing = _get_or_404(finding_id)
+    existing = _get_or_404(finding_id, current_user.id)
     updates: dict[str, Any] = {
         "status": payload.status,
         "updated_at": datetime.now(timezone.utc),
@@ -267,7 +286,7 @@ def update_finding_status(finding_id: str, payload: FindingStatusUpdate) -> Find
         updates["resolution_notes"] = payload.resolution_notes
 
     updated = existing.model_copy(update=updates)
-    get_persistence_service().save_finding(updated)
+    get_persistence_service().save_finding(updated, user_id=current_user.id)
     return updated
 
 
@@ -275,9 +294,10 @@ def update_finding_status(finding_id: str, payload: FindingStatusUpdate) -> Find
 def heal_finding(
     finding_id: str,
     payload: Optional[FindingHealRequest] = Body(default=None),
+    current_user: User = Depends(require_current_user),
 ) -> FindingResponse:
     """Trigger or refresh HealingAgent locator synthesis for a finding."""
-    existing = _get_or_404(finding_id)
+    existing = _get_or_404(finding_id, current_user.id)
     opts = payload or FindingHealRequest()
     selector = (opts.failed_selector or existing.failed_selector or "").strip()
     if not selector:
@@ -318,13 +338,27 @@ def heal_finding(
             "updated_at": datetime.now(timezone.utc),
         }
     )
-    get_persistence_service().save_finding(updated)
+    get_persistence_service().save_finding(updated, user_id=current_user.id)
     return updated
 
 
+@router.delete("/{finding_id}/media", summary="Delete Finding Screenshot & DOM Excerpt")
+def delete_finding_media(
+    finding_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
+    """Strip stored screenshot and DOM excerpt from a finding while keeping triage details."""
+    _get_or_404(finding_id, current_user.id)
+    result = get_persistence_service().purge_user_media(current_user.id, finding_id=finding_id)
+    return {"finding_id": finding_id, **result}
+
+
 @router.delete("/{finding_id}", summary="Delete Finding")
-def delete_finding(finding_id: str) -> dict[str, Any]:
-    """Remove a finding record."""
-    if not get_persistence_service().delete_finding(finding_id):
+def delete_finding(
+    finding_id: str,
+    current_user: User = Depends(require_current_user),
+) -> dict[str, Any]:
+    """Remove a finding record owned by the signed-in user."""
+    if not get_persistence_service().delete_finding(finding_id, user_id=current_user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Finding '{finding_id}' not found")
     return {"deleted": True, "finding_id": finding_id}

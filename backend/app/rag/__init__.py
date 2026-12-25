@@ -1,11 +1,17 @@
-"""Hybrid Code-Aware RAG package: repository indexing, code retrieval, and failure diagnosis."""
+"""Hybrid Code-Aware RAG & Graph RAG package: indexing, code graph, retrieval, and diagnosis."""
 
+from .code_graph import CodeGraph, CodeGraphBuilder, CodeGraphEdge, CodeGraphExpansion, CodeGraphNode
 from .code_retriever import CodeRetriever, RetrievedCodeChunk
 from .diagnosis import CodeAwareDiagnosis, RepositoryDiagnosisEngine
 from .repository_indexer import IndexResult, IndexedChunk, RepositoryIndexer, SourceFileInput, compute_code_embedding
 
 __all__ = [
     "CodeAwareDiagnosis",
+    "CodeGraph",
+    "CodeGraphBuilder",
+    "CodeGraphEdge",
+    "CodeGraphExpansion",
+    "CodeGraphNode",
     "CodeRetriever",
     "IndexResult",
     "IndexedChunk",

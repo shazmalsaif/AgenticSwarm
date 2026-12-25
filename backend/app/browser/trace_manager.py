@@ -287,12 +287,14 @@ class LiveStreamManager:
         provider: Optional[str] = None,
         model_name: Optional[str] = None,
         run_id: Optional[str] = None,
+        user_id: Optional[int] = None,
     ) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             existing = self._streams.get(stream_id)
             state: dict[str, Any] = {
                 "stream_id": stream_id,
+                "user_id": user_id if user_id is not None else (existing or {}).get("user_id"),
                 "run_id": run_id or (existing or {}).get("run_id"),
                 "target_url": target_url or (existing or {}).get("target_url", ""),
                 "provider": provider or (existing or {}).get("provider"),
@@ -531,6 +533,24 @@ class LiveStreamManager:
             return False
         with self._lock:
             return bool((self._streams.get(stream_id) or {}).get("stop_requested"))
+
+    def get_owner_id(self, stream_id: str) -> Optional[int]:
+        with self._lock:
+            st = self._streams.get(stream_id)
+            return st.get("user_id") if st is not None else None
+
+    def user_owns_video(self, user_id: int, filename: str) -> bool:
+        safe = Path(filename).name
+        if not safe:
+            return False
+        with self._lock:
+            for st in self._streams.values():
+                if st.get("user_id") != user_id:
+                    continue
+                for url in st.get("video_urls") or []:
+                    if isinstance(url, str) and Path(url.split("?", 1)[0]).name == safe:
+                        return True
+        return False
 
     def get_events_since(self, stream_id: str, cursor: int = 0) -> tuple[list[dict[str, Any]], str]:
         with self._lock:
