@@ -24,8 +24,10 @@ import {
 import type {
   HealthResponse,
   MotionMode,
+  SignupResponse,
   ThemeMode,
   ToastItem,
+  TokenResponse,
   UserLogin,
   UserResponse,
   UserSignup,
@@ -59,7 +61,8 @@ export interface AppContextValue {
   openAuth: () => void;
   closeAuth: () => void;
   loginWithApi: (credentials: UserLogin) => Promise<UserResponse>;
-  signupWithApi: (payload: UserSignup) => Promise<UserResponse>;
+  signupWithApi: (payload: UserSignup) => Promise<SignupResponse>;
+  completeAuthSession: (res: TokenResponse) => UserResponse;
   logout: () => void;
   addObjective: (objective: string) => void;
   removeObjective: (index: number) => void;
@@ -283,9 +286,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const openAuth = useCallback(() => setAuthOpen(true), []);
   const closeAuth = useCallback(() => setAuthOpen(false), []);
 
-  const loginWithApi = useCallback(
-    async (credentials: UserLogin): Promise<UserResponse> => {
-      const res = await apiLogin(credentials, apiUrl);
+  const completeAuthSession = useCallback(
+    (res: TokenResponse): UserResponse => {
       clearApiCache();
       setStoredToken(res.access_token);
       setToken(res.access_token);
@@ -296,17 +298,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [apiUrl, syncLiveFindingsCount],
   );
 
-  const signupWithApi = useCallback(
-    async (payload: UserSignup): Promise<UserResponse> => {
-      const res = await apiSignup(payload, apiUrl);
-      clearApiCache();
-      setStoredToken(res.access_token);
-      setToken(res.access_token);
-      setUser(res.user);
-      void syncLiveFindingsCount(apiUrl);
-      return res.user;
+  const loginWithApi = useCallback(
+    async (credentials: UserLogin): Promise<UserResponse> => {
+      const res = await apiLogin(credentials, apiUrl);
+      return completeAuthSession(res);
     },
-    [apiUrl, syncLiveFindingsCount],
+    [apiUrl, completeAuthSession],
+  );
+
+  const signupWithApi = useCallback(
+    async (payload: UserSignup): Promise<SignupResponse> => {
+      const res = await apiSignup(payload, apiUrl);
+      if (res.access_token && res.user) {
+        completeAuthSession({
+          access_token: res.access_token,
+          token_type: res.token_type ?? 'bearer',
+          user: res.user,
+        });
+      }
+      return res;
+    },
+    [apiUrl, completeAuthSession],
   );
 
   const logout = useCallback(() => {
@@ -359,6 +371,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       closeAuth,
       loginWithApi,
       signupWithApi,
+      completeAuthSession,
       logout,
       addObjective,
       removeObjective,
@@ -390,6 +403,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       closeAuth,
       loginWithApi,
       signupWithApi,
+      completeAuthSession,
       logout,
       addObjective,
       removeObjective,

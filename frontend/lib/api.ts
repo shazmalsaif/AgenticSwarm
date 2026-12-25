@@ -10,6 +10,7 @@ import type {
   FindingStatus,
   FindingStatusUpdate,
   HealthResponse,
+  MessageResponse,
   ModelsCatalogResponse,
   ProjectCreate,
   ProjectEnvironment,
@@ -26,6 +27,7 @@ import type {
   RepositoryResponse,
   RepositoryUpdateRequest,
   RetrievedCodeChunk,
+  SignupResponse,
   StorageUsageResponse,
   StreamStateResponse,
   TestRunCreateRequest,
@@ -322,10 +324,46 @@ export function login(payload: UserLogin, baseUrlOverride?: string | null): Prom
   );
 }
 
-export function signup(payload: UserSignup, baseUrlOverride?: string | null): Promise<TokenResponse> {
-  return requestJson<TokenResponse>(
+export function signup(payload: UserSignup, baseUrlOverride?: string | null): Promise<SignupResponse> {
+  return requestJson<SignupResponse>(
     API_ROUTES.signup,
     { method: 'POST', body: JSON.stringify(payload) },
+    baseUrlOverride,
+  );
+}
+
+export function verifyEmail(token: string, baseUrlOverride?: string | null): Promise<TokenResponse> {
+  return requestJson<TokenResponse>(
+    API_ROUTES.verifyEmail,
+    { method: 'POST', body: JSON.stringify({ token }) },
+    baseUrlOverride,
+  );
+}
+
+export function resendVerification(email: string, baseUrlOverride?: string | null): Promise<MessageResponse> {
+  return requestJson<MessageResponse>(
+    API_ROUTES.resendVerification,
+    { method: 'POST', body: JSON.stringify({ email }) },
+    baseUrlOverride,
+  );
+}
+
+export function forgotPassword(email: string, baseUrlOverride?: string | null): Promise<MessageResponse> {
+  return requestJson<MessageResponse>(
+    API_ROUTES.forgotPassword,
+    { method: 'POST', body: JSON.stringify({ email }) },
+    baseUrlOverride,
+  );
+}
+
+export function resetPassword(
+  token: string,
+  newPassword: string,
+  baseUrlOverride?: string | null,
+): Promise<MessageResponse> {
+  return requestJson<MessageResponse>(
+    API_ROUTES.resetPassword,
+    { method: 'POST', body: JSON.stringify({ token, new_password: newPassword }) },
     baseUrlOverride,
   );
 }

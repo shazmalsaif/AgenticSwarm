@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { ApiError } from '@/lib/api';
+import { ApiError, forgotPassword, resendVerification } from '@/lib/api';
 import { useApp } from './AppProvider';
 
 interface NavRoute {
@@ -30,6 +30,7 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const {
+    apiUrl,
     backendOnline,
     liveFindingsCount,
     user,
@@ -44,12 +45,34 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
     logout,
   } = useApp();
 
-  const [gateMode, setGateMode] = useState<'login' | 'signup'>('login');
+  const [gateMode, setGateMode] = useState<'login' | 'signup' | 'forgot'>('login');
   const [gateEmail, setGateEmail] = useState<string>('');
   const [gatePassword, setGatePassword] = useState<string>('');
   const [gateFullName, setGateFullName] = useState<string>('');
   const [gateError, setGateError] = useState<string>('');
+  const [gateNotice, setGateNotice] = useState<string>('');
+  const [gateNeedsResend, setGateNeedsResend] = useState<boolean>(false);
+  const [gateResendBusy, setGateResendBusy] = useState<boolean>(false);
   const [gateBusy, setGateBusy] = useState<boolean>(false);
+
+  const handleGateResend = async () => {
+    const cleanEmail = gateEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setGateError('Enter your email address above first.');
+      return;
+    }
+    setGateError('');
+    setGateResendBusy(true);
+    try {
+      const res = await resendVerification(cleanEmail, apiUrl);
+      setGateNotice(res.message);
+      showToast('Confirmation email sent');
+    } catch (err) {
+      setGateError(err instanceof ApiError ? err.detail : 'Failed to resend confirmation email');
+    } finally {
+      setGateResendBusy(false);
+    }
+  };
 
   const handleGateSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -58,31 +81,53 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
       setGateError('Enter a valid email address.');
       return;
     }
-    if (gatePassword.length < 4) {
+    if (gateMode !== 'forgot' && gatePassword.length < 4) {
       setGateError('Password must be at least 4 characters.');
       return;
     }
     setGateError('');
+    setGateNotice('');
+    setGateNeedsResend(false);
     setGateBusy(true);
     try {
-      const signedIn =
-        gateMode === 'login'
-          ? await loginWithApi({ email: cleanEmail, password: gatePassword })
-          : await signupWithApi({
-              email: cleanEmail,
-              password: gatePassword,
-              full_name: gateFullName.trim() || null,
-            });
+      if (gateMode === 'forgot') {
+        const res = await forgotPassword(cleanEmail, apiUrl);
+        setGateNotice(res.message);
+        showToast('Password reset link sent');
+        return;
+      }
+
+      if (gateMode === 'login') {
+        const signedIn = await loginWithApi({ email: cleanEmail, password: gatePassword });
+        setGatePassword('');
+        showToast(`Signed in as ${signedIn.email}`);
+        return;
+      }
+
+      const signupRes = await signupWithApi({
+        email: cleanEmail,
+        password: gatePassword,
+        full_name: gateFullName.trim() || null,
+      });
       setGatePassword('');
-      showToast(`Signed in as ${signedIn.email}`);
+      if (signupRes.requires_verification || !signupRes.user) {
+        setGateNotice(signupRes.message);
+        setGateNeedsResend(true);
+        showToast('Confirmation link sent — check your inbox');
+        return;
+      }
+      showToast(`Signed in as ${signupRes.user.email}`);
     } catch (err) {
-      setGateError(
+      const msg =
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
             ? err.message
-            : 'Authentication failed',
-      );
+            : 'Authentication failed';
+      setGateError(msg);
+      if (err instanceof ApiError && err.status === 403 && msg.toLowerCase().includes('verif')) {
+        setGateNeedsResend(true);
+      }
     } finally {
       setGateBusy(false);
     }
@@ -393,20 +438,28 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
             >
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                 <h1 style={{ fontSize: '20px' }}>
-                  {gateMode === 'login' ? 'Sign in to AgentSwarm' : 'Create your AgentSwarm account'}
+                  {gateMode === 'login'
+                    ? 'Sign in to AgentSwarm'
+                    : gateMode === 'signup'
+                      ? 'Create your AgentSwarm account'
+                      : 'Reset your password'}
                 </h1>
                 <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
-                  An email account is required to run tests, view your isolated history, and manage screenshots.
+                  {gateMode === 'forgot'
+                    ? 'Enter your account email and we will send a 30-minute reset link.'
+                    : 'A verified email account is required to run tests, view your isolated history, and manage screenshots.'}
                 </p>
               </div>
 
-              <div style={{ display: 'flex', gap: '6px' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className={`choice-pill${gateMode === 'login' ? ' active' : ''}`}
                   onClick={() => {
                     setGateMode('login');
                     setGateError('');
+                    setGateNotice('');
+                    setGateNeedsResend(false);
                   }}
                 >
                   Sign In
@@ -417,10 +470,15 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                   onClick={() => {
                     setGateMode('signup');
                     setGateError('');
+                    setGateNotice('');
+                    setGateNeedsResend(false);
                   }}
                 >
                   Sign Up
                 </button>
+                {gateMode === 'forgot' ? (
+                  <span className="choice-pill active">Reset Password</span>
+                ) : null}
               </div>
 
               {gateMode === 'signup' ? (
@@ -452,18 +510,47 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                 />
               </div>
 
-              <div className="field-group">
-                <label htmlFor="gate-password">Password</label>
-                <input
-                  id="gate-password"
-                  type="password"
-                  className="input"
-                  autoComplete={gateMode === 'login' ? 'current-password' : 'new-password'}
-                  value={gatePassword}
-                  onChange={(e) => setGatePassword(e.target.value)}
-                  placeholder="Enter password"
-                />
-              </div>
+              {gateMode !== 'forgot' ? (
+                <div className="field-group">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label htmlFor="gate-password">Password</label>
+                    {gateMode === 'login' ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 'auto', padding: '0 4px', fontSize: '12px', color: 'var(--brand)' }}
+                        onClick={() => {
+                          setGateMode('forgot');
+                          setGateError('');
+                          setGateNotice('');
+                          setGateNeedsResend(false);
+                        }}
+                      >
+                        Forgot password?
+                      </button>
+                    ) : null}
+                  </div>
+                  <input
+                    id="gate-password"
+                    type="password"
+                    className="input"
+                    autoComplete={gateMode === 'login' ? 'current-password' : 'new-password'}
+                    value={gatePassword}
+                    onChange={(e) => setGatePassword(e.target.value)}
+                    placeholder="Enter password"
+                  />
+                </div>
+              ) : null}
+
+              {gateNotice ? (
+                <div
+                  className="info-box"
+                  role="status"
+                  style={{ fontSize: '12.5px', borderColor: 'var(--brand-border)', color: 'var(--ok)' }}
+                >
+                  {gateNotice}
+                </div>
+              ) : null}
 
               {gateError ? (
                 <div className="field-err" aria-live="polite">
@@ -471,12 +558,27 @@ export function ConsoleShell({ children }: { children: React.ReactNode }) {
                 </div>
               ) : null}
 
+              {gateNeedsResend ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={gateResendBusy}
+                  onClick={() => void handleGateResend()}
+                >
+                  {gateResendBusy ? 'Sending confirmation…' : 'Resend confirmation email'}
+                </button>
+              ) : null}
+
               <button type="submit" className="btn btn-primary btn-pill" disabled={gateBusy}>
                 {gateBusy
-                  ? 'Authenticating…'
+                  ? gateMode === 'forgot'
+                    ? 'Sending link…'
+                    : 'Authenticating…'
                   : gateMode === 'login'
                     ? 'Sign in to Console'
-                    : 'Create Account & Continue'}
+                    : gateMode === 'signup'
+                      ? 'Create Account & Send Link'
+                      : 'Send Password Reset Link'}
               </button>
 
               <div style={{ fontSize: '11.5px', color: 'var(--ink-3)', textAlign: 'center' }}>

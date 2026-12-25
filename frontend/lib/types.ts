@@ -17,6 +17,7 @@ export interface UserResponse {
   email: string;
   full_name?: string | null;
   is_active: boolean;
+  email_verified?: boolean;
   created_at?: string | null;
 }
 
@@ -24,6 +25,19 @@ export interface TokenResponse {
   access_token: string;
   token_type: string;
   user: UserResponse;
+}
+
+export interface SignupResponse {
+  message: string;
+  email: string;
+  requires_verification: boolean;
+  access_token?: string | null;
+  token_type?: string;
+  user?: UserResponse | null;
+}
+
+export interface MessageResponse {
+  message: string;
 }
 
 export interface HealthResponse {

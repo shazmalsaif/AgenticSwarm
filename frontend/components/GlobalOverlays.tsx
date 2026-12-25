@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ApiError } from '@/lib/api';
+import { ApiError, forgotPassword, resendVerification } from '@/lib/api';
 import { useApp } from './AppProvider';
 
 interface CmdItem {
@@ -17,6 +17,7 @@ export function GlobalOverlays() {
   const {
     theme,
     motion,
+    apiUrl,
     toasts,
     cmdkOpen,
     authOpen,
@@ -37,11 +38,14 @@ export function GlobalOverlays() {
   const [cmdQuery, setCmdQuery] = useState('');
   const [cmdSelected, setCmdSelected] = useState(0);
 
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'forgot'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [needsResend, setNeedsResend] = useState(false);
+  const [resendBusy, setResendBusy] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const commands = useMemo<CmdItem[]>(
@@ -114,6 +118,8 @@ export function GlobalOverlays() {
     if (!dlg) return;
     if (authOpen) {
       setAuthError('');
+      setAuthNotice('');
+      setNeedsResend(false);
       if (!dlg.open) {
         dlg.showModal();
       }
@@ -148,6 +154,25 @@ export function GlobalOverlays() {
     }
   };
 
+  const handleResend = async () => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAuthError('Enter your email address above first.');
+      return;
+    }
+    setAuthError('');
+    setResendBusy(true);
+    try {
+      const res = await resendVerification(cleanEmail, apiUrl);
+      setAuthNotice(res.message);
+      showToast('Confirmation email sent');
+    } catch (err) {
+      setAuthError(err instanceof ApiError ? err.detail : 'Failed to resend confirmation email');
+    } finally {
+      setResendBusy(false);
+    }
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanEmail = email.trim();
@@ -155,24 +180,45 @@ export function GlobalOverlays() {
       setAuthError('Enter a valid email address.');
       return;
     }
-    if (password.length < 4) {
+    if (authMode !== 'forgot' && password.length < 4) {
       setAuthError('Password must be at least 4 characters.');
       return;
     }
 
     setAuthError('');
+    setAuthNotice('');
+    setNeedsResend(false);
     setAuthSubmitting(true);
     try {
-      const signedInUser =
-        authMode === 'login'
-          ? await loginWithApi({ email: cleanEmail, password })
-          : await signupWithApi({
-              email: cleanEmail,
-              password,
-              full_name: fullName.trim() || null,
-            });
+      if (authMode === 'forgot') {
+        const res = await forgotPassword(cleanEmail, apiUrl);
+        setAuthNotice(res.message);
+        showToast('Password reset link sent');
+        return;
+      }
+
+      if (authMode === 'login') {
+        const signedInUser = await loginWithApi({ email: cleanEmail, password });
+        closeAuth();
+        showToast(`Signed in as ${signedInUser.email}`);
+        router.push('/app');
+        return;
+      }
+
+      const signupRes = await signupWithApi({
+        email: cleanEmail,
+        password,
+        full_name: fullName.trim() || null,
+      });
+      if (signupRes.requires_verification || !signupRes.user) {
+        setAuthNotice(signupRes.message);
+        setNeedsResend(true);
+        setPassword('');
+        showToast('Confirmation link sent — check your inbox');
+        return;
+      }
       closeAuth();
-      showToast(`Signed in as ${signedInUser.email}`);
+      showToast(`Signed in as ${signupRes.user.email}`);
       router.push('/app');
     } catch (err) {
       const message =
@@ -182,6 +228,9 @@ export function GlobalOverlays() {
             ? err.message
             : 'Authentication request failed';
       setAuthError(message);
+      if (err instanceof ApiError && err.status === 403 && message.toLowerCase().includes('verif')) {
+        setNeedsResend(true);
+      }
     } finally {
       setAuthSubmitting(false);
     }
@@ -268,7 +317,11 @@ export function GlobalOverlays() {
       >
         <div className="dialog-head">
           <strong id="auth-title" style={{ fontSize: '15px' }}>
-            {authMode === 'login' ? 'Sign in to AgentSwarm' : 'Create AgentSwarm Account'}
+            {authMode === 'login'
+              ? 'Sign in to AgentSwarm'
+              : authMode === 'signup'
+                ? 'Create AgentSwarm Account'
+                : 'Reset Your Password'}
           </strong>
           <button
             type="button"
@@ -285,13 +338,15 @@ export function GlobalOverlays() {
           style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
           noValidate
         >
-          <div style={{ display: 'flex', gap: '6px' }}>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
             <button
               type="button"
               className={`choice-pill${authMode === 'login' ? ' active' : ''}`}
               onClick={() => {
                 setAuthMode('login');
                 setAuthError('');
+                setAuthNotice('');
+                setNeedsResend(false);
               }}
             >
               Sign In
@@ -302,14 +357,23 @@ export function GlobalOverlays() {
               onClick={() => {
                 setAuthMode('signup');
                 setAuthError('');
+                setAuthNotice('');
+                setNeedsResend(false);
               }}
             >
               Sign Up
             </button>
+            {authMode === 'forgot' ? (
+              <span className="choice-pill active">Reset Password</span>
+            ) : null}
           </div>
 
           <p style={{ fontSize: '13px', color: 'var(--ink-2)' }}>
-            Sign in with your AgentSwarm account or create one below.
+            {authMode === 'forgot'
+              ? 'Enter your account email and we will send a 30-minute password reset link.'
+              : authMode === 'signup'
+                ? 'Create an account — we will email a confirmation link to activate it.'
+                : 'Sign in with your verified AgentSwarm email account.'}
           </p>
 
           {authMode === 'signup' ? (
@@ -344,30 +408,74 @@ export function GlobalOverlays() {
             />
           </div>
 
-          <div className="field-group">
-            <label htmlFor="auth-password">Password</label>
-            <input
-              id="auth-password"
-              name="password"
-              type="password"
-              autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
-              className="input"
-              placeholder="Enter password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </div>
+          {authMode !== 'forgot' ? (
+            <div className="field-group">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label htmlFor="auth-password">Password</label>
+                {authMode === 'login' ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 'auto', padding: '0 4px', fontSize: '12px', color: 'var(--brand)' }}
+                    onClick={() => {
+                      setAuthMode('forgot');
+                      setAuthError('');
+                      setAuthNotice('');
+                      setNeedsResend(false);
+                    }}
+                  >
+                    Forgot password?
+                  </button>
+                ) : null}
+              </div>
+              <input
+                id="auth-password"
+                name="password"
+                type="password"
+                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                className="input"
+                placeholder="Enter password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
+          ) : null}
+
+          {authNotice ? (
+            <div
+              className="info-box"
+              role="status"
+              style={{ fontSize: '12.5px', borderColor: 'var(--brand-border)', color: 'var(--ok)' }}
+            >
+              {authNotice}
+            </div>
+          ) : null}
 
           <div className="field-err" aria-live="polite">
             {authError}
           </div>
 
+          {needsResend ? (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={resendBusy}
+              onClick={() => void handleResend()}
+            >
+              {resendBusy ? 'Sending confirmation…' : 'Resend confirmation email'}
+            </button>
+          ) : null}
+
           <button type="submit" className="btn btn-primary btn-pill" disabled={authSubmitting}>
             {authSubmitting
-              ? 'Authenticating…'
+              ? authMode === 'forgot'
+                ? 'Sending link…'
+                : 'Authenticating…'
               : authMode === 'login'
                 ? 'Sign in & Open Workspace'
-                : 'Create Account & Open Workspace'}
+                : authMode === 'signup'
+                  ? 'Create Account & Send Link'
+                  : 'Send Password Reset Link'}
           </button>
         </form>
       </dialog>
