@@ -127,6 +127,10 @@ class SwarmGraphState(TypedDict, total=False):
     run_started_at: float
     turns_used: int
     consecutive_dedup_skips: int
+    total_dedup_exhaustions: int
+    final_recheck_active: bool
+    final_recheck_done: bool
+    recheck_target_id: Optional[str]
     last_observation: str
     coverage_summary: dict[str, Any]
 
@@ -658,22 +662,112 @@ def build_swarm_graph(
         reason = str(res_dict.get("completion_reason") or "").strip()
         summary = f"{gid} -> {st}"
         if parts:
-            if len(parts) <= 12:
-                rendered_parts = parts
-            else:
-                omitted = len(parts) - 10
-                rendered_parts = [*parts[:4], f"... (+{omitted} steps omitted) ...", *parts[-6:]]
-            summary += ": " + " ; ".join(rendered_parts)
+            summary += ": " + " ; ".join(parts)
         elif reason:
-            summary += f": {reason[:160]}"
+            summary += f": {reason[:240]}"
         return summary
 
-    def _mark_task_failed(memory: PlannerMemory, gid: str, reason: str) -> None:
+    def _extract_goal_elements(goal_or_actions: Any) -> list[dict[str, Any]]:
+        if isinstance(goal_or_actions, dict):
+            raw_items = goal_or_actions.get("steps") or []
+        elif isinstance(goal_or_actions, list):
+            raw_items = goal_or_actions
+        else:
+            raw_items = []
+        extracted: list[dict[str, Any]] = []
+        for item in raw_items:
+            d = item.model_dump() if hasattr(item, "model_dump") else (dict(item) if isinstance(item, dict) else {})
+            name = (d.get("target_hint") or d.get("name") or "").strip()
+            if not name:
+                continue
+            extracted.append(
+                {
+                    "role": d.get("role") or ("textbox" if d.get("action") == "fill" else "button"),
+                    "name": name,
+                    "nth": d.get("nth"),
+                }
+            )
+        return extracted
+
+    def _defer_failed_task(
+        memory: PlannerMemory,
+        session: Optional[Any],
+        gid: str,
+        goal: Optional[dict[str, Any]],
+        reason: str,
+        *,
+        actions_override: Optional[list[Any]] = None,
+    ) -> None:
+        clean_reason = (reason or "exhausted").strip()[:160]
         item = next((c for c in memory.checklist if c.id == gid), None)
         if item and item.status != "done":
             memory.apply_updates(
-                [ChecklistItem(id=gid, title=item.title, status="failed", result_note=reason[:160])]
+                [
+                    ChecklistItem(
+                        id=gid,
+                        title=item.title,
+                        status="failed",
+                        result_note=f"Exhausted (deferred for final re-check): {clean_reason}"[:200],
+                    )
+                ]
             )
+        elements = _extract_goal_elements(actions_override if actions_override is not None else goal)
+        if session is not None and hasattr(session, "mark_element_exhausted"):
+            for el in elements:
+                session.mark_element_exhausted(el.get("role"), el.get("name"), el.get("nth"))
+        if gid in memory.permanently_failed:
+            return
+        if any(d.get("task_id") == gid for d in memory.deferred_failures):
+            return
+        steps_copy = []
+        if actions_override is not None:
+            steps_copy = [a.model_dump() if hasattr(a, "model_dump") else dict(a) for a in actions_override]
+        elif isinstance(goal, dict):
+            steps_copy = [s.model_dump() if hasattr(s, "model_dump") else dict(s) for s in (goal.get("steps") or []) if isinstance(s, (dict,)) or hasattr(s, "model_dump")]
+        memory.deferred_failures.append(
+            {
+                "task_id": gid,
+                "title": (item.title if item else (goal.get("title") if isinstance(goal, dict) else gid)) or gid,
+                "reason": clean_reason,
+                "elements": elements,
+                "steps": steps_copy,
+            }
+        )
+
+    def _mark_permanently_failed(
+        memory: PlannerMemory,
+        session: Optional[Any],
+        gid: str,
+        goal: Optional[dict[str, Any]],
+        reason: str,
+        *,
+        elements_override: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        clean_reason = (reason or "failed final re-check").strip()[:160]
+        item = next((c for c in memory.checklist if c.id == gid), None)
+        if item:
+            memory.apply_updates(
+                [
+                    ChecklistItem(
+                        id=gid,
+                        title=item.title,
+                        status="failed",
+                        result_note=f"Permanently failed after final re-check: {clean_reason}"[:200],
+                    )
+                ]
+            )
+        if gid not in memory.permanently_failed:
+            memory.permanently_failed.append(gid)
+        deferred_match = next((d for d in memory.deferred_failures if d.get("task_id") == gid), None)
+        memory.deferred_failures = [d for d in memory.deferred_failures if d.get("task_id") != gid]
+        elements = (
+            elements_override
+            if elements_override is not None
+            else ((deferred_match.get("elements") if deferred_match else None) or _extract_goal_elements(goal))
+        )
+        if session is not None and hasattr(session, "mark_element_permanently_failed"):
+            for el in elements:
+                session.mark_element_permanently_failed(el.get("role"), el.get("name"), el.get("nth"))
 
     def _failure_retry_key(gid: str, failures: list[dict[str, Any]], fallback_step: Optional[int] = None) -> tuple[str, Optional[int]]:
         if failures and isinstance(failures[0], dict):
@@ -695,14 +789,104 @@ def build_swarm_graph(
         turns_used: int,
         dedup_skips: int,
         last_observation: str,
+        final_recheck_active: Optional[bool] = None,
+        final_recheck_done: Optional[bool] = None,
+        total_dedup_exhaustions: Optional[int] = None,
     ) -> dict[str, Any]:
         target_url = str(state.get("target_url") or "")
         max_turns = int(state.get("max_turns") or 60)
         max_duration_seconds = int(state.get("max_duration_seconds") or 600)
         run_started_at = float(state.get("run_started_at") or time.monotonic())
         session = state.get("browser_session")
+        recheck_active = bool(state.get("final_recheck_active")) if final_recheck_active is None else bool(final_recheck_active)
+        recheck_done = bool(state.get("final_recheck_done")) if final_recheck_done is None else bool(final_recheck_done)
+        dedup_exhaustions = int(state.get("total_dedup_exhaustions") or 0) if total_dedup_exhaustions is None else int(total_dedup_exhaustions)
 
-        def _finish(summary_msg: str, resolved_model: Optional[str] = None) -> dict[str, Any]:
+        def _base_tracking_fields() -> dict[str, Any]:
+            return {
+                "final_recheck_active": recheck_active,
+                "final_recheck_done": recheck_done,
+                "total_dedup_exhaustions": dedup_exhaustions,
+            }
+
+        def _build_recheck_observation() -> str:
+            items = [
+                f"{d.get('task_id')}: {d.get('title')} ({d.get('reason')})"
+                for d in memory.deferred_failures
+            ]
+            return (
+                "FINAL RE-CHECK PASS: Main test pass is complete. Retry each deferred/exhausted failed item ONCE now: "
+                + "; ".join(items)
+                + ". If it fails again, it will be permanently marked failed and the run will stop."
+            )
+
+        def _refresh_live_state() -> tuple[str, str, dict[str, Any]]:
+            if session is not None and hasattr(session, "observe"):
+                live_state, dom_text, _ = session.observe(force_refresh=True)
+                d_hash = str(live_state.get("dom_hash") or "")
+                cov = session.get_coverage_summary() if hasattr(session, "get_coverage_summary") else {}
+            else:
+                dom_text = str(state.get("dom_summary") or state.get("dom_snapshot") or "")
+                d_hash = str(target_url)
+                cov = dict(state.get("coverage_summary") or {})
+            for url in (cov.get("visited_urls") or []):
+                clean_u = str(url or "").strip()
+                if clean_u and clean_u not in memory.visited_urls:
+                    memory.visited_urls.append(clean_u)
+            return dom_text, d_hash, cov
+
+        def _enter_final_recheck_state() -> None:
+            nonlocal recheck_active, last_observation
+            recheck_active = True
+            memory.executed_signatures = []
+            if session is not None and hasattr(session, "unlock_exhausted_for_final_recheck"):
+                session.unlock_exhausted_for_final_recheck()
+            ids = ", ".join(str(d.get("task_id") or "TASK") for d in memory.deferred_failures)
+            recheck_log = (
+                f"Main test pass complete. Starting 1 final end-of-run re-check for "
+                f"{len(memory.deferred_failures)} exhausted/failed item(s): {ids}"
+            )
+            memory.append_log(recheck_log)
+            history.append("supervisor:start_final_recheck")
+            last_observation = _build_recheck_observation()
+            if stream_mgr and stream_id:
+                stream_mgr.push_log(stream_id, "Planner Supervisor", recheck_log, status="warning")
+
+        def _finish(
+            summary_msg: str,
+            resolved_model: Optional[str] = None,
+            *,
+            allow_final_recheck: bool = True,
+        ) -> dict[str, Any]:
+            nonlocal recheck_active, recheck_done, last_observation
+            user_stopped = bool(stream_mgr and stream_id and stream_mgr.is_stop_requested(stream_id))
+            timed_out = bool(max_duration_seconds > 0 and (time.monotonic() - run_started_at) >= max_duration_seconds)
+            if (
+                allow_final_recheck
+                and not recheck_active
+                and not recheck_done
+                and bool(memory.deferred_failures)
+                and not user_stopped
+                and not timed_out
+                and turns_used < max_turns
+            ):
+                _enter_final_recheck_state()
+                return _run_react_turn(
+                    state,
+                    memory,
+                    personas_dict,
+                    raw_failures,
+                    history,
+                    stream_mgr,
+                    stream_id,
+                    turns_used=turns_used,
+                    dedup_skips=0,
+                    last_observation=last_observation,
+                    final_recheck_active=True,
+                    final_recheck_done=False,
+                    total_dedup_exhaustions=dedup_exhaustions,
+                )
+
             gen_by = f"langchain:{resolved_model}" if resolved_model else "langchain"
             tp_dict = memory.to_test_plan_dict(target_url, generated_by=gen_by, summary_override=summary_msg)
             if raw_failures and not state.get("triage_report"):
@@ -732,6 +916,7 @@ def build_swarm_graph(
                     "next_agent": "triage",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    **_base_tracking_fields(),
                 }
             if stream_mgr and stream_id:
                 stream_mgr.update_partial(stream_id, "test_plan", tp_dict)
@@ -755,31 +940,25 @@ def build_swarm_graph(
                 "next_agent": "finish",
                 "supervisor_history": history,
                 "current_agent": "planner_supervisor",
+                **_base_tracking_fields(),
             }
 
         if stream_mgr and stream_id and stream_mgr.is_stop_requested(stream_id):
-            return _finish("Stopped by user request. Wrapping up swarm run cleanly.")
+            return _finish("Stopped by user request. Wrapping up swarm run cleanly.", allow_final_recheck=False)
 
         if max_duration_seconds > 0 and (time.monotonic() - run_started_at) >= max_duration_seconds:
-            return _finish(f"Reached max duration ({max_duration_seconds}s). Wrapping up swarm run.")
+            return _finish(f"Reached max duration ({max_duration_seconds}s). Wrapping up swarm run.", allow_final_recheck=False)
 
         if turns_used >= max_turns:
-            return _finish(f"Reached max {max_turns} ReAct turns. Wrapping up swarm run.")
+            return _finish(f"Reached max {max_turns} ReAct turns. Wrapping up swarm run.", allow_final_recheck=False)
 
-        if session is not None and hasattr(session, "observe"):
-            live_state, live_dom, _ = session.observe(force_refresh=True)
-            dom_hash = str(live_state.get("dom_hash") or "")
-            coverage = session.get_coverage_summary() if hasattr(session, "get_coverage_summary") else {}
-        else:
-            live_dom = str(state.get("dom_summary") or state.get("dom_snapshot") or "")
-            dom_hash = str(target_url)
-            coverage = dict(state.get("coverage_summary") or {})
+        live_dom, dom_hash, coverage = _refresh_live_state()
 
         personas_summary = _format_personas_summary(personas_dict)
         persona_requests_count = int(state.get("persona_requests_count") or 0)
         resolved_model: Optional[str] = None
 
-        for _dedup_attempt in range(5):
+        for _dedup_attempt in range(8):
             next_turn_num = turns_used + 1
             if stream_mgr and stream_id:
                 stream_mgr.update_stage(
@@ -788,24 +967,35 @@ def build_swarm_graph(
                     f"Planner Supervisor ReAct turn {next_turn_num}/{max_turns}...",
                     stage_index=0,
                 )
-            try:
-                decision, resolved_model = planner.decide_next_turn(
-                    target_url=target_url,
-                    objectives=list(state.get("objectives") or []),
-                    memory=memory,
-                    personas_summary=personas_summary,
-                    live_dom=live_dom,
-                    coverage_summary=coverage,
-                    turn_number=next_turn_num,
-                    max_turns=max_turns,
-                    last_observation=last_observation,
-                )
-            except Exception as exc:
-                msg = f"Planner Supervisor ReAct turn failed: {str(exc)[:180]}"
+            decision = None
+            last_exc: Optional[Exception] = None
+            for _llm_attempt in range(2):
+                try:
+                    decision, resolved_model = planner.decide_next_turn(
+                        target_url=target_url,
+                        objectives=list(state.get("objectives") or []),
+                        memory=memory,
+                        personas_summary=personas_summary,
+                        live_dom=live_dom,
+                        coverage_summary=coverage,
+                        turn_number=next_turn_num,
+                        max_turns=max_turns,
+                        last_observation=last_observation,
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if _llm_attempt == 0:
+                        warn_msg = f"Planner Supervisor turn {next_turn_num} transient error (retrying once): {str(exc)[:140]}"
+                        if stream_mgr and stream_id:
+                            stream_mgr.push_log(stream_id, "Planner Supervisor", warn_msg, status="warning")
+            if last_exc is not None or decision is None:
+                msg = f"Planner Supervisor ReAct turn failed: {str(last_exc)[:180]}"
                 if stream_mgr and stream_id:
                     stream_mgr.push_log(stream_id, "Planner Supervisor", msg, status="error")
                 memory.discovered_issues.append(msg)
-                return _finish(msg)
+                return _finish(msg, allow_final_recheck=False)
 
             turns_used += 1
             if decision.checklist_updates:
@@ -849,6 +1039,7 @@ def build_swarm_graph(
                         "next_agent": "persona",
                         "supervisor_history": history,
                         "current_agent": "planner_supervisor",
+                        **_base_tracking_fields(),
                     }
                 limit_msg = "Persona request limit reached; act directly using existing personas or synthetic inputs."
                 memory.append_log(limit_msg)
@@ -865,8 +1056,23 @@ def build_swarm_graph(
                             f"Turn {turns_used}/{max_turns} Thought: {thought_preview}",
                             status="info",
                         )
+                if recheck_active:
+                    for rem in list(memory.deferred_failures):
+                        rem_id = str(rem.get("task_id") or "TASK")
+                        _mark_permanently_failed(
+                            memory,
+                            session,
+                            rem_id,
+                            None,
+                            str(rem.get("reason") or "not retried during final re-check"),
+                            elements_override=rem.get("elements"),
+                        )
+                    recheck_active = False
+                    recheck_done = True
+                    done_msg = decision.completion_summary or "Final re-check pass finished. Wrapping up swarm run."
+                    return _finish(done_msg, resolved_model=resolved_model, allow_final_recheck=False)
                 done_msg = decision.completion_summary or "All planned checks completed. Wrapping up swarm run."
-                return _finish(done_msg, resolved_model=resolved_model)
+                return _finish(done_msg, resolved_model=resolved_model, allow_final_recheck=True)
 
             dom_sig = hashlib.md5(dom_hash.encode("utf-8", errors="ignore")).hexdigest()[:12] if dom_hash else "empty"
             filtered_actions: list[dict[str, Any]] = []
@@ -880,19 +1086,93 @@ def build_swarm_graph(
 
             if not filtered_actions:
                 dedup_skips += 1
-                untested_hint = ""
                 untested_samples = coverage.get("untested_samples") or []
-                if untested_samples:
-                    untested_hint = " Remaining untested: " + ", ".join(str(x) for x in untested_samples[:12])
-                warn = (
-                    "Skipped duplicate action(s) already executed on unchanged DOM. "
-                    f"Pick an [UNTESTED] control or finish.{untested_hint}"
+                untested_hint = (
+                    " Remaining untested: " + ", ".join(str(x) for x in untested_samples)
+                    if untested_samples
+                    else ""
                 )
-                memory.append_log(warn)
-                last_observation = warn
-                if dedup_skips >= 5 or turns_used >= max_turns:
-                    return _finish("Stopped after repeated duplicate actions on unchanged DOM.", resolved_model=resolved_model)
-                continue
+                if dedup_skips == 1:
+                    warn = (
+                        "Skipped duplicate action(s) already executed on unchanged DOM (attempt 1/2). "
+                        f"Pick an [UNTESTED] control or finish.{untested_hint}"
+                    )
+                    memory.append_log(warn)
+                    last_observation = warn
+                    if turns_used >= max_turns:
+                        return _finish("Reached max turns after duplicate action.", resolved_model=resolved_model, allow_final_recheck=False)
+                    continue
+
+                if recheck_active:
+                    for rem in list(memory.deferred_failures):
+                        rem_id = str(rem.get("task_id") or "TASK")
+                        _mark_permanently_failed(
+                            memory,
+                            session,
+                            rem_id,
+                            None,
+                            str(rem.get("reason") or "duplicate action during final re-check"),
+                            elements_override=rem.get("elements"),
+                        )
+                    recheck_active = False
+                    recheck_done = True
+                    return _finish(
+                        "Final re-check hit duplicate action; stopping cleanly.",
+                        resolved_model=resolved_model,
+                        allow_final_recheck=False,
+                    )
+
+                stuck_tid = (decision.active_task_id or f"T{turns_used}").strip() or f"T{turns_used}"
+                if session is not None:
+                    stuck_item = next((c for c in memory.checklist if c.id == stuck_tid), None)
+                    if not stuck_item or stuck_item.status != "done":
+                        _defer_failed_task(
+                            memory,
+                            session,
+                            stuck_tid,
+                            None,
+                            "Duplicate action on unchanged DOM (2 attempts)",
+                            actions_override=decision.actions,
+                        )
+                    else:
+                        for el in _extract_goal_elements(decision.actions):
+                            if hasattr(session, "mark_element_exhausted"):
+                                session.mark_element_exhausted(el.get("role"), el.get("name"), el.get("nth"))
+                    live_dom, dom_hash, coverage = _refresh_live_state()
+                    untested_samples = coverage.get("untested_samples") or []
+                    untested_hint = (
+                        " Remaining untested: " + ", ".join(str(x) for x in untested_samples)
+                        if untested_samples
+                        else ""
+                    )
+
+                dedup_exhaustions += 1
+                if untested_samples and dedup_exhaustions < 8 and turns_used < max_turns:
+                    exhaust_msg = (
+                        f"Skipped duplicate action(s) (attempt 2/2) — marked stuck control(s) exhausted "
+                        f"for {stuck_tid} and continuing to remaining untested controls.{untested_hint}"
+                    )
+                    memory.append_log(exhaust_msg)
+                    last_observation = exhaust_msg
+                    dedup_skips = 0
+                    if stream_mgr and stream_id:
+                        stream_mgr.push_log(stream_id, "Planner Supervisor", exhaust_msg, status="warning")
+                    continue
+
+                if session is None and dedup_skips == 2 and turns_used < max_turns:
+                    pivot_msg = (
+                        "Skipped duplicate action(s) already executed on unchanged DOM (attempt 2/2). "
+                        "Marked stuck action exhausted — pivot to a DIFFERENT control on the next turn or finish."
+                    )
+                    memory.append_log(pivot_msg)
+                    last_observation = pivot_msg
+                    continue
+
+                return _finish(
+                    "No remaining untested controls after exhausting duplicate actions.",
+                    resolved_model=resolved_model,
+                    allow_final_recheck=True,
+                )
 
             dedup_skips = 0
             memory.executed_signatures.extend(new_sigs)
@@ -944,9 +1224,10 @@ def build_swarm_graph(
                 "next_agent": "navigator",
                 "supervisor_history": history,
                 "current_agent": "planner_supervisor",
+                **_base_tracking_fields(),
             }
 
-        return _finish("Completed ReAct loop without new unique actions.", resolved_model=resolved_model)
+        return _finish("Completed ReAct loop without new unique actions.", resolved_model=resolved_model, allow_final_recheck=True)
 
     def _planner_supervisor(state: SwarmGraphState) -> dict[str, Any]:
         stream_id = state.get("stream_id")
@@ -964,6 +1245,11 @@ def build_swarm_graph(
         turns_used = int(state.get("turns_used") or 0)
         dedup_skips = int(state.get("consecutive_dedup_skips") or 0)
         last_observation = str(state.get("last_observation") or "")
+        session = state.get("browser_session")
+        recheck_active = bool(state.get("final_recheck_active"))
+        recheck_done = bool(state.get("final_recheck_done"))
+        dedup_exhaustions = int(state.get("total_dedup_exhaustions") or 0)
+        max_turns = int(state.get("max_turns") or 60)
 
         if phase in ("", "init"):
             return _run_react_turn(
@@ -999,7 +1285,79 @@ def build_swarm_graph(
             was_retry = bool(state.get("is_retry_dispatch"))
             retry_key, fail_step = _failure_retry_key(gid, last_failures)
 
-            if last_failures and not was_retry and retries.get(retry_key, 0) < max_retries:
+            if recheck_active:
+                deferred_match = next((d for d in memory.deferred_failures if d.get("task_id") == gid), None)
+                if deferred_match is None and memory.deferred_failures:
+                    deferred_match = memory.deferred_failures[0]
+                matched_id = str(deferred_match.get("task_id") or gid) if deferred_match else gid
+                matched_elements = deferred_match.get("elements") if deferred_match else None
+                if not last_failures:
+                    memory.deferred_failures = [d for d in memory.deferred_failures if d.get("task_id") != matched_id]
+                    item = next((c for c in memory.checklist if c.id == matched_id), None)
+                    if item:
+                        memory.apply_updates(
+                            [ChecklistItem(id=matched_id, title=item.title, status="done", result_note="Passed on final end-of-run re-check")]
+                        )
+                    if session is not None and hasattr(session, "record_tested_element"):
+                        for el in (matched_elements or _extract_goal_elements(goal)):
+                            session.record_tested_element(el.get("role"), el.get("name"), el.get("nth"))
+                    history.append(f"supervisor:final_recheck_passed:{matched_id}")
+                    memory.append_log(f"{matched_id} PASSED on final end-of-run re-check.")
+                    if stream_mgr and stream_id:
+                        stream_mgr.push_log(stream_id, "Planner Supervisor", f"{matched_id} PASSED on final end-of-run re-check.", status="success")
+                else:
+                    _mark_permanently_failed(memory, session, matched_id, goal, obs, elements_override=matched_elements)
+                    history.append(f"supervisor:final_recheck_failed:{matched_id}")
+                    memory.append_log(f"{matched_id} PERMANENTLY FAILED on final end-of-run re-check.")
+                    if stream_mgr and stream_id:
+                        stream_mgr.push_log(stream_id, "Planner Supervisor", f"{matched_id} FAILED again on final re-check — permanently failed.", status="error")
+
+                if not memory.deferred_failures or turns_used >= max_turns:
+                    recheck_active = False
+                    recheck_done = True
+                    target_url = str(state.get("target_url") or "")
+                    summary_msg = (
+                        f"Final re-check pass complete. "
+                        f"Permanently failed: {', '.join(memory.permanently_failed) if memory.permanently_failed else 'none'}."
+                    )
+                    tp_dict = memory.to_test_plan_dict(target_url, generated_by="langchain", summary_override=summary_msg)
+                    if stream_mgr and stream_id:
+                        stream_mgr.update_partial(stream_id, "test_plan", tp_dict)
+                        stream_mgr.push_log(stream_id, "Planner Supervisor", summary_msg, status="success")
+                    history.append("supervisor->finish")
+                    return {
+                        "test_plan": tp_dict,
+                        "planner_memory": memory.model_dump(),
+                        "raw_failures": merged_failures,
+                        "pending_failures": [],
+                        "is_retry_dispatch": False,
+                        "failed_step_number": None,
+                        "current_goal": None,
+                        "assigned_persona": None,
+                        "healed_locator_hint": None,
+                        "last_observation": summary_msg,
+                        "supervisor_phase": "done",
+                        "next_agent": "finish",
+                        "supervisor_history": history,
+                        "current_agent": "planner_supervisor",
+                        "final_recheck_active": False,
+                        "final_recheck_done": True,
+                        "total_dedup_exhaustions": dedup_exhaustions,
+                    }
+
+                rem_list = "; ".join(f"{d.get('task_id')}: {d.get('title')}" for d in memory.deferred_failures)
+                next_note = (
+                    f"{matched_id} final re-check complete. "
+                    f"Continue FINAL RE-CHECK PASS — retry remaining deferred item(s) ONCE now: {rem_list}."
+                )
+                return _run_react_turn(
+                    {**state, "raw_failures": merged_failures, "is_retry_dispatch": False, "failed_step_number": None},
+                    memory, personas_dict, merged_failures, history, stream_mgr, stream_id,
+                    turns_used=turns_used, dedup_skips=0, last_observation=next_note,
+                    final_recheck_active=True, final_recheck_done=False, total_dedup_exhaustions=dedup_exhaustions,
+                )
+
+            if last_failures and retries.get(retry_key, 0) < max_retries:
                 err_preview = str((last_failures[0] or {}).get("error_message") or "failure")[:120]
                 memory.discovered_issues.append(f"{gid}: {err_preview}")
                 history.append(f"supervisor->triage:{gid}")
@@ -1020,14 +1378,25 @@ def build_swarm_graph(
                     "next_agent": "triage",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
             if last_failures:
-                _mark_task_failed(memory, gid, f"Retry failed: {obs[:120]}")
-                last_observation = (
-                    f"{obs} | NOTE: Retry for {gid} FAILED. Mark {gid} as 'failed' in checklist_updates "
-                    "and move on to a DIFFERENT [UNTESTED] control — DO NOT retry the same action."
+                attempts_done = retries.get(retry_key, 0) + 1
+                _defer_failed_task(
+                    memory,
+                    session,
+                    gid,
+                    goal,
+                    f"Failed after {attempts_done} attempts: {obs[:120]}",
                 )
-                memory.append_log(f"{gid} retry failed; moving to next untested control.")
+                last_observation = (
+                    f"{obs} | NOTE: {gid} exhausted after {attempts_done} attempts and deferred for "
+                    f"1 final re-check at end of run. Mark {gid} as 'failed' in checklist_updates "
+                    "and move on to a DIFFERENT [UNTESTED] control now."
+                )
+                memory.append_log(f"{gid} exhausted ({attempts_done} attempts); deferred for final re-check, moving to next untested control.")
             elif was_retry:
                 history.append(f"supervisor:verified_heal:{gid}")
                 memory.append_log(f"{gid} healed retry VERIFIED PASSED.")
@@ -1064,6 +1433,9 @@ def build_swarm_graph(
                     "next_agent": "healing",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
             should_overlay_retry = bool(goal) and retries.get(retry_key, 0) < max_retries and any(
                 isinstance(d, dict) and (d.get("category") == "OVERLAY_BLOCKING" or d.get("recommended_next_agent") == "retry_verification")
@@ -1083,6 +1455,9 @@ def build_swarm_graph(
                     "next_agent": "navigator",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
             if not goal:
                 history.append("supervisor->finish")
@@ -1092,12 +1467,16 @@ def build_swarm_graph(
                     "next_agent": "finish",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
             diag_summary = ", ".join(str(d.get("category") or "ERROR") for d in last_diags if isinstance(d, dict))
-            _mark_task_failed(memory, gid, f"Triage: {diag_summary or 'non-healable failure'}")
+            _defer_failed_task(memory, session, gid, goal, f"Triage: {diag_summary or 'non-healable failure'}")
             note = (
                 f"Triage verdict for {gid}: {diag_summary or 'non-healable failure'}. "
-                f"Mark {gid} as 'failed' and move to a DIFFERENT [UNTESTED] control — DO NOT repeat the failed action."
+                f"{gid} marked exhausted & deferred for 1 final re-check at end of run. "
+                "Move to a DIFFERENT [UNTESTED] control now."
             )
             memory.append_log(note)
             return _run_react_turn(
@@ -1129,6 +1508,9 @@ def build_swarm_graph(
                     "next_agent": "navigator",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
             if not goal:
                 history.append("supervisor->finish")
@@ -1138,11 +1520,15 @@ def build_swarm_graph(
                     "next_agent": "finish",
                     "supervisor_history": history,
                     "current_agent": "planner_supervisor",
+                    "final_recheck_active": recheck_active,
+                    "final_recheck_done": recheck_done,
+                    "total_dedup_exhaustions": dedup_exhaustions,
                 }
-            _mark_task_failed(memory, gid, "Healing finished without retry")
+            _defer_failed_task(memory, session, gid, goal, "Healing finished without retry")
             note = (
                 f"Healing finished for {gid} without retry. "
-                f"Mark {gid} as 'failed' and move to a DIFFERENT [UNTESTED] control — DO NOT repeat the failed action."
+                f"{gid} marked exhausted & deferred for 1 final re-check at end of run. "
+                "Move to a DIFFERENT [UNTESTED] control now."
             )
             memory.append_log(note)
             return _run_react_turn(

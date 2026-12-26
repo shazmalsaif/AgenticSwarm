@@ -454,7 +454,7 @@ class BrowserToolkit:
         return f"{clean_role}:{clean_name}"
 
     @classmethod
-    def extract_live_page_state(cls, page: Any, max_elements: int = 250) -> dict[str, Any]:
+    def extract_live_page_state(cls, page: Any, max_elements: int = 500) -> dict[str, Any]:
         """Extract compact visible interactive elements, active overlays, headings, and DOM excerpt from a live Page."""
         if page is None:
             return {
@@ -511,7 +511,7 @@ class BrowserToolkit:
                 title: document.title || '',
                 blocking_overlays: cleanOverlays,
                 active_modal_selector: activeModalSelector,
-                interactive_elements: els.slice(0, maxEls || 250),
+                interactive_elements: els.slice(0, maxEls || 500),
                 headings,
                 visible_text: visText,
                 dom_excerpt: domExcerpt.slice(0, 2000),
@@ -550,6 +550,9 @@ class BrowserToolkit:
     def format_live_state_for_llm(
         state: dict[str, Any],
         tested_keys: Optional[set[str]] = None,
+        exhausted_keys: Optional[set[str]] = None,
+        permanently_failed_keys: Optional[set[str]] = None,
+        recheck_keys: Optional[set[str]] = None,
     ) -> str:
         """Render a compact, prompt-friendly view containing visible interactive elements and coverage tags."""
         url = str(state.get("url") or "")
@@ -568,7 +571,7 @@ class BrowserToolkit:
         if headings:
             lines.append("Visible Headings: " + " | ".join(str(h) for h in headings[:10]))
 
-        shown = elements[:250]
+        shown = list(elements)
         active_modal_sel = str(state.get("active_modal_selector") or "").strip()
         scope_to_modal = bool(
             active_modal_sel
@@ -582,30 +585,12 @@ class BrowserToolkit:
                 f"ACTIVE MODAL ({active_modal_sel}): Interact ONLY with controls inside this modal, "
                 "or close it before clicking background page elements."
             )
-        untested_els: list[dict[str, Any]] = []
-        tested_els: list[dict[str, Any]] = []
-        skipped_els: list[dict[str, Any]] = []
-        for el in shown:
-            if BrowserToolkit.is_unclickable_or_loading(el):
-                skipped_els.append(el)
-                continue
-            if tested_keys is not None:
-                cov_key = BrowserToolkit.element_coverage_key(el.get("role"), el.get("name"), el.get("nth"))
-                if cov_key and cov_key in tested_keys:
-                    tested_els.append(el)
-                    continue
-            if scope_to_modal and not el.get("in_modal"):
-                continue
-            untested_els.append(el)
 
-        if tested_keys is not None:
-            all_clickable = len(shown) - len(skipped_els)
-            lines.append(f"Coverage: {len(tested_els)}/{all_clickable} visible interactive elements tested")
+        recheck_set = recheck_keys or set()
+        exhausted_set = exhausted_keys or set()
+        perm_failed_set = permanently_failed_keys or set()
 
-        ordered_untested = [e for e in untested_els if e.get("is_fixed")] + [e for e in untested_els if not e.get("is_fixed")]
-        render_els = ordered_untested[:120]
-        lines.append(f"Untested Interactive Elements ({len(render_els)}):")
-        for idx, el in enumerate(render_els, start=1):
+        def _render_element_line(idx: int, el: dict[str, Any], default_tag: str = "UNTESTED") -> str:
             role = el.get("role") or "button"
             name = el.get("name") or ""
             label = el.get("label") or ""
@@ -614,10 +599,12 @@ class BrowserToolkit:
             same_cnt = int(el.get("same_name_count") or 1)
             nth_val = el.get("nth")
             flags: list[str] = []
-            if tested_keys is not None:
+            if default_tag == "RECHECK":
+                flags.append("FINAL RE-CHECK")
+            elif tested_keys is not None:
                 cov_key = BrowserToolkit.element_coverage_key(role, name, nth_val)
                 if cov_key:
-                    flags.append("UNTESTED")
+                    flags.append(default_tag)
             elif el.get("in_viewport"):
                 flags.append("visible")
             if el.get("is_fixed"):
@@ -641,19 +628,68 @@ class BrowserToolkit:
                 parts.append(f"testid={json.dumps(testid)}")
             if flags:
                 parts.append(f"({', '.join(flags)})")
-            lines.append("- " + " ".join(parts))
+            return "- " + " ".join(parts)
+
+        def _compact_label(el: dict[str, Any]) -> str:
+            r = str(el.get("role") or "button")
+            n = str(el.get("name") or "")[:30]
+            same_cnt = int(el.get("same_name_count") or 1)
+            nth_val = el.get("nth")
+            suffix = f"#{int(nth_val)}" if (same_cnt > 1 and nth_val is not None) else ""
+            return f"{r}:{n}{suffix}"
+
+        recheck_els: list[dict[str, Any]] = []
+        exhausted_els: list[dict[str, Any]] = []
+        perm_failed_els: list[dict[str, Any]] = []
+        untested_els: list[dict[str, Any]] = []
+        tested_els: list[dict[str, Any]] = []
+        skipped_els: list[dict[str, Any]] = []
+        for el in shown:
+            if BrowserToolkit.is_unclickable_or_loading(el):
+                skipped_els.append(el)
+                continue
+            cov_key = BrowserToolkit.element_coverage_key(el.get("role"), el.get("name"), el.get("nth"))
+            if cov_key and cov_key in perm_failed_set:
+                perm_failed_els.append(el)
+                continue
+            if tested_keys is not None and cov_key and cov_key in tested_keys:
+                tested_els.append(el)
+                continue
+            if cov_key and cov_key in recheck_set:
+                recheck_els.append(el)
+                continue
+            if cov_key and cov_key in exhausted_set:
+                exhausted_els.append(el)
+                continue
+            if scope_to_modal and not el.get("in_modal"):
+                continue
+            untested_els.append(el)
+
+        if tested_keys is not None:
+            all_clickable = len(shown) - len(skipped_els)
+            lines.append(f"Coverage: {len(tested_els)}/{all_clickable} visible interactive elements tested")
+
+        if recheck_els:
+            lines.append(f"Final Re-check Targets ({len(recheck_els)}) — retry ONCE now:")
+            for idx, el in enumerate(recheck_els, start=1):
+                lines.append(_render_element_line(idx, el, default_tag="RECHECK"))
+
+        ordered_untested = [e for e in untested_els if e.get("is_fixed")] + [e for e in untested_els if not e.get("is_fixed")]
+        lines.append(f"Untested Interactive Elements ({len(ordered_untested)}):")
+        for idx, el in enumerate(ordered_untested, start=1):
+            lines.append(_render_element_line(idx, el, default_tag="UNTESTED"))
 
         if tested_els:
-            tested_labels: list[str] = []
-            for el in tested_els:
-                r = str(el.get("role") or "button")
-                n = str(el.get("name") or "")[:30]
-                same_cnt = int(el.get("same_name_count") or 1)
-                nth_val = el.get("nth")
-                suffix = f"#{int(nth_val)}" if (same_cnt > 1 and nth_val is not None) else ""
-                tested_labels.append(f"{r}:{n}{suffix}")
-            compact_tested = ", ".join(tested_labels)[:3000]
+            compact_tested = ", ".join(_compact_label(el) for el in tested_els)
             lines.append(f"Already Tested ({len(tested_els)}): {compact_tested}")
+
+        if exhausted_els:
+            compact_exhausted = ", ".join(_compact_label(el) for el in exhausted_els)
+            lines.append(f"Deferred / Exhausted ({len(exhausted_els)}) (skip for now — will retry once at end of run): {compact_exhausted}")
+
+        if perm_failed_els:
+            compact_perm = ", ".join(_compact_label(el) for el in perm_failed_els)
+            lines.append(f"Permanently Failed ({len(perm_failed_els)}) (do not retry): {compact_perm}")
 
         if skipped_els:
             skipped_labels = [

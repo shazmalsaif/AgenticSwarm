@@ -214,6 +214,10 @@ class BrowserSession:
         self.cache_hits: int = 0
         self.cache_misses: int = 0
         self.tested_elements: set[str] = set()
+        self.failed_element_counts: dict[str, int] = {}
+        self.exhausted_elements: set[str] = set()
+        self.recheck_elements: set[str] = set()
+        self.permanently_failed_elements: set[str] = set()
         self.discovered_elements: dict[str, str] = {}
         self.visited_urls: list[str] = []
 
@@ -588,30 +592,136 @@ class BrowserSession:
                 eff_role = "combobox"
         added = False
         key = BrowserToolkit.element_coverage_key(eff_role, name, nth)
-        if key and key not in self.tested_elements:
-            self.tested_elements.add(key)
-            added = True
+        if key:
+            if key not in self.tested_elements:
+                self.tested_elements.add(key)
+                added = True
+            for bucket in (self.exhausted_elements, self.recheck_elements, self.permanently_failed_elements):
+                if key in bucket:
+                    bucket.discard(key)
+                    added = True
         clean_name = (name or "").strip().lower()
         if clean_name:
             target_suffix = f":{clean_name}#{int(nth)}" if (nth is not None and int(nth) > 0) else f":{clean_name}"
             for disc_key in list(self.discovered_elements.keys()):
-                if disc_key.endswith(target_suffix) and disc_key not in self.tested_elements:
-                    self.tested_elements.add(disc_key)
-                    added = True
+                if disc_key.endswith(target_suffix):
+                    if disc_key not in self.tested_elements:
+                        self.tested_elements.add(disc_key)
+                        added = True
+                    for bucket in (self.exhausted_elements, self.recheck_elements, self.permanently_failed_elements):
+                        if disc_key in bucket:
+                            bucket.discard(disc_key)
+                            added = True
         if added:
             self.invalidate_dom_cache()
 
+    def record_failed_element(
+        self,
+        role: Optional[str],
+        name: Optional[str],
+        nth: Optional[int] = None,
+        *,
+        exhaust_threshold: int = 2,
+    ) -> tuple[str, bool]:
+        """Track failed attempts per element key; mark exhausted once count reaches threshold."""
+        cov_key = BrowserToolkit.element_coverage_key(role, name, nth)
+        if not cov_key:
+            return "", False
+        count = self.failed_element_counts.get(cov_key, 0) + 1
+        self.failed_element_counts[cov_key] = count
+        became_exhausted = False
+        if count >= exhaust_threshold and cov_key not in self.permanently_failed_elements:
+            if cov_key not in self.exhausted_elements:
+                self.exhausted_elements.add(cov_key)
+                became_exhausted = True
+            self.recheck_elements.discard(cov_key)
+            self.invalidate_dom_cache()
+        return cov_key, became_exhausted
+
+    def mark_element_exhausted(
+        self,
+        role: Optional[str],
+        name: Optional[str],
+        nth: Optional[int] = None,
+    ) -> str:
+        """Mark an element exhausted/deferred so Planner skips it until the final end-of-run re-check."""
+        cov_key = BrowserToolkit.element_coverage_key(role, name, nth)
+        changed = False
+        if cov_key and cov_key not in self.permanently_failed_elements:
+            if cov_key not in self.exhausted_elements:
+                self.exhausted_elements.add(cov_key)
+                changed = True
+            if cov_key in self.recheck_elements:
+                self.recheck_elements.discard(cov_key)
+                changed = True
+        clean_name = (name or "").strip().lower()
+        if clean_name:
+            target_suffix = f":{clean_name}#{int(nth)}" if (nth is not None and int(nth) > 0) else f":{clean_name}"
+            for disc_key in list(self.discovered_elements.keys()):
+                if disc_key.endswith(target_suffix) and disc_key not in self.permanently_failed_elements:
+                    if disc_key not in self.exhausted_elements:
+                        self.exhausted_elements.add(disc_key)
+                        changed = True
+                    if disc_key in self.recheck_elements:
+                        self.recheck_elements.discard(disc_key)
+                        changed = True
+        if changed:
+            self.invalidate_dom_cache()
+        return cov_key
+
+    def unlock_exhausted_for_final_recheck(self) -> list[str]:
+        """Move exhausted (non-permanently-failed) elements into final re-check targets once."""
+        unlocked = sorted(self.exhausted_elements - self.permanently_failed_elements)
+        if unlocked:
+            self.recheck_elements.update(unlocked)
+            self.exhausted_elements.clear()
+            self.invalidate_dom_cache()
+        return unlocked
+
+    def mark_element_permanently_failed(
+        self,
+        role: Optional[str],
+        name: Optional[str],
+        nth: Optional[int] = None,
+    ) -> str:
+        """Permanently exclude an element after it fails the end-of-run final re-check."""
+        cov_key = BrowserToolkit.element_coverage_key(role, name, nth)
+        changed = False
+        if cov_key:
+            self.recheck_elements.discard(cov_key)
+            self.exhausted_elements.discard(cov_key)
+            if cov_key not in self.permanently_failed_elements:
+                self.permanently_failed_elements.add(cov_key)
+                changed = True
+        clean_name = (name or "").strip().lower()
+        if clean_name:
+            target_suffix = f":{clean_name}#{int(nth)}" if (nth is not None and int(nth) > 0) else f":{clean_name}"
+            for disc_key in list(self.discovered_elements.keys()):
+                if disc_key.endswith(target_suffix):
+                    self.recheck_elements.discard(disc_key)
+                    self.exhausted_elements.discard(disc_key)
+                    if disc_key not in self.permanently_failed_elements:
+                        self.permanently_failed_elements.add(disc_key)
+                        changed = True
+        if changed:
+            self.invalidate_dom_cache()
+        return cov_key
+
     def get_coverage_summary(self) -> dict[str, Any]:
         """Summarize discovered vs tested interactive elements across visited states."""
+        excluded = self.tested_elements | self.exhausted_elements | self.permanently_failed_elements
         untested = [
             label
             for key, label in self.discovered_elements.items()
-            if key not in self.tested_elements
+            if key not in excluded
         ]
         return {
             "total_discovered": len(self.discovered_elements),
             "total_tested": len(self.tested_elements),
-            "untested_samples": untested[:25],
+            "untested_samples": untested,
+            "exhausted_count": len(self.exhausted_elements),
+            "recheck_count": len(self.recheck_elements),
+            "permanently_failed_count": len(self.permanently_failed_elements),
             "visited_urls": list(self.visited_urls),
         }
 
@@ -623,7 +733,7 @@ class BrowserSession:
                 self.cache_hits += 1
                 return self._cached_state, self._cached_llm_summary, True
 
-        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=250)
+        state = BrowserToolkit.extract_live_page_state(self.page, max_elements=500)
         cur_url = str(state.get("url") or "").strip()
         if cur_url and cur_url not in self.visited_urls:
             self.visited_urls.append(cur_url)
@@ -638,7 +748,13 @@ class BrowserSession:
             if key and key not in self.discovered_elements:
                 label = f"{role}: {name[:60]} (#{int(nth)})" if (same_cnt > 1 and nth is not None) else f"{role}: {name[:60]}"
                 self.discovered_elements[key] = label
-        summary = BrowserToolkit.format_live_state_for_llm(state, tested_keys=self.tested_elements)
+        summary = BrowserToolkit.format_live_state_for_llm(
+            state,
+            tested_keys=self.tested_elements,
+            exhausted_keys=self.exhausted_elements,
+            permanently_failed_keys=self.permanently_failed_elements,
+            recheck_keys=self.recheck_elements,
+        )
         self._cached_dom_hash = str(state.get("dom_hash") or "")
         self._cached_state = state
         self._cached_llm_summary = summary
@@ -725,6 +841,8 @@ class BrowserSession:
         # Pre-action blocking overlay guard
         blocker = self.ensure_no_blocking_overlay(goal_text=goal_text, action_name=action.name)
         if blocker:
+            if action.name:
+                self.record_failed_element(action.role, action.name, action.nth, exhaust_threshold=2)
             err_msg = f"Blocking overlay '{blocker}' intercepts pointer events before step {step_number}."
             self.invalidate_dom_cache()
             state, _, _ = self.observe(force_refresh=True)
@@ -912,6 +1030,8 @@ class BrowserSession:
             current_url = str(getattr(self.page, "url", "") or live_url)
             runtime_errors = delta["page_errors"] or delta["server_errors"]
             if runtime_errors:
+                if action.name:
+                    self.record_failed_element(action.role, action.name, action.nth, exhaust_threshold=2)
                 err_msg = f"Runtime error after {action.description}: {runtime_errors[0]}"
                 self.invalidate_dom_cache()
                 state, _, _ = self.observe(force_refresh=True)
@@ -1027,6 +1147,8 @@ class BrowserSession:
                 stream_mgr.update_stage(self.stream_id, "navigator", f"{goal_id} step {step_number}: {action.description[:60]}", stage_index=2)
             return step_res, None
         except Exception as exc:
+            if action.name:
+                self.record_failed_element(action.role, action.name, action.nth, exhaust_threshold=2)
             self.invalidate_dom_cache()
             elapsed = round((time.perf_counter() - started) * 1000, 2)
             current_url = str(getattr(self.page, "url", "") or "")

@@ -1317,7 +1317,9 @@ def test_summarize_goal_result_keeps_tail_steps() -> None:
     assert "omitted" not in log_5
 
     log_16 = "\n".join(_run_with_step_count(16, "Step 16 Final Submit"))
-    assert "(+6 steps omitted)" in log_16
+    assert "omitted" not in log_16
+    assert "Step 5" in log_16
+    assert "Step 10" in log_16
     assert "Step 16 Final Submit" in log_16
 
 
@@ -2034,6 +2036,381 @@ def test_queued_swarm_run_cancel_does_not_leak_semaphore():
         tr.MAX_CONCURRENT_RUNS = orig_max
 
 
+def test_option_a_exhausts_continues_and_final_recheck_permanently_stops_on_second_fail() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    class _ExhaustThenFinishPlanner:
+        def __init__(self) -> None:
+            self.observations: list[str] = []
+            self.step = 0
+
+        def decide_next_turn(self, *, memory, last_observation: str = "", **kwargs):
+            self.observations.append(last_observation)
+            self.step += 1
+            if self.step == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Test flaky T1",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Flaky Submit", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="FlakyBtn", description="Click FlakyBtn")],
+                    ),
+                    "stub-model",
+                )
+            if self.step == 2:
+                assert "deferred for 1 final re-check" in last_observation
+                return (
+                    SupervisorTurnDecision(
+                        thought="Move to untested T2",
+                        decision="act",
+                        active_task_id="T2",
+                        checklist_updates=[ChecklistItem(id="T2", title="Healthy Nav", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="NavBtn", description="Click NavBtn")],
+                    ),
+                    "stub-model",
+                )
+            if self.step == 3:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Main pass done",
+                        decision="finish",
+                        active_task_id="T2",
+                        checklist_updates=[ChecklistItem(id="T2", title="Healthy Nav", status="done", result_note="OK")],
+                        completion_summary="Main pass complete",
+                    ),
+                    "stub-model",
+                )
+            assert "FINAL RE-CHECK PASS" in last_observation
+            return (
+                SupervisorTurnDecision(
+                    thought="Retry deferred T1 once",
+                    decision="act",
+                    active_task_id="T1",
+                    checklist_updates=[],
+                    actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="FlakyBtn", description="Retry FlakyBtn")],
+                ),
+                "stub-model",
+            )
+
+    def _nav_handler(state, calls):
+        gid = state["current_goal"]["goal_id"]
+        if gid == "T1":
+            return (
+                {"scenario_id": "T1", "overall_status": "failed", "failures": [{"failure_id": f"F-{len(calls)}", "failed_selector": "#flaky"}]},
+                [{"failure_id": f"F-{len(calls)}", "failed_selector": "#flaky"}],
+            )
+        return (
+            {"scenario_id": "T2", "overall_status": "passed", "steps": [{"action": {"description": "Nav"}, "status": "passed"}], "failures": []},
+            [],
+        )
+
+    planner = _ExhaustThenFinishPlanner()
+    nav = _StubNavigator(_nav_handler)
+    triage = _StubTriage("SELECTOR_DRIFT", True)
+    healing = _StubHealing("getByRole('button', { name: 'FlakyBtn' })")
+    graph = build_swarm_graph(
+        planner_agent=planner,
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=triage,
+        healing_agent=healing,
+    )
+    out = graph.invoke({"target_url": "https://site.test", "max_heal_retries_per_goal": 1, "max_turns": 10}, config={"recursion_limit": 80})
+
+    # T1 initial + T1 heal retry + T2 main pass + T1 final re-check = 4 navigator calls
+    assert [c["goal_id"] for c in nav.calls] == ["T1", "T1", "T2", "T1"]
+    assert triage.calls == 1
+    assert healing.calls == 1
+    assert out["supervisor_phase"] == "done"
+    assert out["final_recheck_done"] is True
+    assert out["planner_memory"]["permanently_failed"] == ["T1"]
+    assert out["planner_memory"]["deferred_failures"] == []
+    t1 = next(c for c in out["planner_memory"]["checklist"] if c["id"] == "T1")
+    t2 = next(c for c in out["planner_memory"]["checklist"] if c["id"] == "T2")
+    assert t1["status"] == "failed"
+    assert "Permanently failed" in t1["result_note"]
+    assert t2["status"] == "done"
+
+
+def test_final_recheck_pass_recovers_deferred_failure() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+
+    class _RecoverOnFinalRecheckPlanner:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def decide_next_turn(self, *, last_observation: str = "", **kwargs):
+            self.step += 1
+            if self.step == 1:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Test T1",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="Temp Glitch", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="GlitchBtn", description="Click GlitchBtn")],
+                    ),
+                    "stub-model",
+                )
+            if self.step == 2:
+                return (
+                    SupervisorTurnDecision(
+                        thought="Main pass finished",
+                        decision="finish",
+                        active_task_id="T1",
+                        checklist_updates=[],
+                        completion_summary="Done main pass",
+                    ),
+                    "stub-model",
+                )
+            assert "FINAL RE-CHECK PASS" in last_observation
+            return (
+                SupervisorTurnDecision(
+                    thought="Final re-check T1",
+                    decision="act",
+                    active_task_id="T1",
+                    checklist_updates=[],
+                    actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="GlitchBtn", description="Retry GlitchBtn")],
+                ),
+                "stub-model",
+            )
+
+    def _nav_handler(state, calls):
+        if len(calls) <= 2:
+            return (
+                {"scenario_id": "T1", "overall_status": "failed", "failures": [{"failure_id": f"F-{len(calls)}", "failed_selector": "#glitch"}]},
+                [{"failure_id": f"F-{len(calls)}", "failed_selector": "#glitch"}],
+            )
+        return (
+            {"scenario_id": "T1", "overall_status": "passed", "steps": [{"action": {"description": "GlitchBtn ok"}, "status": "passed"}], "failures": []},
+            [],
+        )
+
+    nav = _StubNavigator(_nav_handler)
+    graph = build_swarm_graph(
+        planner_agent=_RecoverOnFinalRecheckPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("SELECTOR_DRIFT", True),
+        healing_agent=_StubHealing("getByRole('button', { name: 'GlitchBtn' })"),
+    )
+    out = graph.invoke({"target_url": "https://site.test", "max_heal_retries_per_goal": 1, "max_turns": 10}, config={"recursion_limit": 80})
+
+    assert [c["goal_id"] for c in nav.calls] == ["T1", "T1", "T1"]
+    assert out["supervisor_phase"] == "done"
+    assert out["planner_memory"]["deferred_failures"] == []
+    assert out["planner_memory"]["permanently_failed"] == []
+    t1 = next(c for c in out["planner_memory"]["checklist"] if c["id"] == "T1")
+    assert t1["status"] == "done"
+    assert "final end-of-run re-check" in t1["result_note"].lower()
+
+
+def test_duplicate_exhausts_stuck_control_and_continues_to_next_untested() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision, TestStepPlan
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    class _StubBrowserSession:
+        def __init__(self) -> None:
+            self.tested_elements: set[str] = set()
+            self.exhausted_elements: set[str] = set()
+            self.recheck_elements: set[str] = set()
+            self.permanently_failed_elements: set[str] = set()
+            self.discovered_elements = {"button:btna": "button: BtnA", "button:btnb": "button: BtnB"}
+            self.visited_urls = ["https://site.test"]
+
+        def mark_element_exhausted(self, role, name, nth=None):
+            key = BrowserToolkit.element_coverage_key(role, name, nth)
+            if key and key not in self.permanently_failed_elements:
+                self.exhausted_elements.add(key)
+            return key
+
+        def unlock_exhausted_for_final_recheck(self):
+            unlocked = sorted(self.exhausted_elements - self.permanently_failed_elements)
+            self.recheck_elements.update(unlocked)
+            self.exhausted_elements.clear()
+            return unlocked
+
+        def mark_element_permanently_failed(self, role, name, nth=None):
+            key = BrowserToolkit.element_coverage_key(role, name, nth)
+            if key:
+                self.recheck_elements.discard(key)
+                self.exhausted_elements.discard(key)
+                self.permanently_failed_elements.add(key)
+            return key
+
+        def record_tested_element(self, role, name, nth=None, action_type=None):
+            key = BrowserToolkit.element_coverage_key(role, name, nth)
+            if key:
+                self.tested_elements.add(key)
+                self.exhausted_elements.discard(key)
+                self.recheck_elements.discard(key)
+
+        def get_coverage_summary(self):
+            excl = self.tested_elements | self.exhausted_elements | self.permanently_failed_elements
+            untested = [v for k, v in self.discovered_elements.items() if k not in excl]
+            return {
+                "total_discovered": len(self.discovered_elements),
+                "total_tested": len(self.tested_elements),
+                "untested_samples": untested,
+                "visited_urls": list(self.visited_urls),
+            }
+
+        def observe(self, force_refresh=False):
+            state = {
+                "url": "https://site.test",
+                "title": "Test",
+                "interactive_elements": [
+                    {"role": "button", "name": "BtnA"},
+                    {"role": "button", "name": "BtnB"},
+                ],
+            }
+            return (
+                state,
+                BrowserToolkit.format_live_state_for_llm(
+                    state,
+                    tested_keys=self.tested_elements,
+                    exhausted_keys=self.exhausted_elements,
+                    permanently_failed_keys=self.permanently_failed_elements,
+                    recheck_keys=self.recheck_elements,
+                ),
+                "hash-1",
+            )
+
+    class _DupThenPivotPlanner:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def decide_next_turn(self, *, last_observation: str = "", **kwargs):
+            self.step += 1
+            if self.step in (1, 2, 3):
+                return (
+                    SupervisorTurnDecision(
+                        thought="Click BtnA",
+                        decision="act",
+                        active_task_id="T1",
+                        checklist_updates=[ChecklistItem(id="T1", title="BtnA", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="BtnA", description="Click BtnA")],
+                    ),
+                    "stub-model",
+                )
+            if self.step == 4:
+                assert "BtnB" in last_observation
+                assert "button:btna" in session.exhausted_elements
+                return (
+                    SupervisorTurnDecision(
+                        thought="Continue to untested BtnB",
+                        decision="act",
+                        active_task_id="T2",
+                        checklist_updates=[ChecklistItem(id="T2", title="BtnB", status="in_progress")],
+                        actions=[TestStepPlan(step_number=1, action="click", role="button", target_hint="BtnB", description="Click BtnB")],
+                    ),
+                    "stub-model",
+                )
+            return (
+                SupervisorTurnDecision(
+                    thought="Done",
+                    decision="finish",
+                    active_task_id="T2",
+                    checklist_updates=[ChecklistItem(id="T2", title="BtnB", status="done")],
+                    completion_summary="Done",
+                ),
+                "stub-model",
+            )
+
+    session = _StubBrowserSession()
+    def _nav_handler(state, calls):
+        gid = state["current_goal"]["goal_id"]
+        if gid == "T2":
+            session.record_tested_element("button", "BtnB")
+        return ({"scenario_id": gid, "overall_status": "passed", "steps": [{"action": {"description": gid}, "status": "passed"}], "failures": []}, [])
+
+    nav = _StubNavigator(_nav_handler)
+    graph = build_swarm_graph(
+        planner_agent=_DupThenPivotPlanner(),
+        persona_agent=_StubPersona([]),
+        navigator_agent=nav,
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out = graph.invoke({"target_url": "https://site.test", "browser_session": session, "max_turns": 10}, config={"recursion_limit": 80})
+
+    assert [c["goal_id"] for c in nav.calls] == ["T1", "T2"]
+    assert "button:btna" in session.permanently_failed_elements
+    assert "button:btnb" in session.tested_elements
+    assert out["supervisor_phase"] == "done"
+
+
+def test_full_history_and_dom_have_no_truncation_caps() -> None:
+    from backend.app.agent.planner_agent import PlannerMemory
+    from backend.app.browser.browser_tools import BrowserToolkit
+
+    mem = PlannerMemory()
+    for i in range(1, 46):
+        mem.append_log(f"Turn {i}: clicked control-{i} -> PASSED")
+    for j in range(1, 21):
+        mem.discovered_issues.append(f"Issue-{j}: minor warning")
+    mem.visited_urls = ["https://site.test/", "https://site.test/pricing"]
+    prompt_text = mem.to_prompt_text()
+    assert "Turn 1: clicked control-1 -> PASSED" in prompt_text
+    assert "Turn 25: clicked control-25 -> PASSED" in prompt_text
+    assert "Turn 45: clicked control-45 -> PASSED" in prompt_text
+    assert "Issue-1: minor warning" in prompt_text
+    assert "Issue-20: minor warning" in prompt_text
+    assert "https://site.test/pricing" in prompt_text
+
+    elements = [{"role": "button", "name": f"LongActionButtonNameNumber_{i:03d}"} for i in range(1, 161)]
+    elements.append({"role": "button", "name": "DeferredTarget"})
+    elements.append({"role": "button", "name": "RecheckTarget"})
+    tested_keys = {f"button:longactionbuttonnamenumber_{i:03d}" for i in range(1, 161)}
+    rendered = BrowserToolkit.format_live_state_for_llm(
+        {"url": "https://site.test", "title": "Big", "interactive_elements": elements},
+        tested_keys=tested_keys,
+        exhausted_keys={"button:deferredtarget"},
+        recheck_keys={"button:rechecktarget"},
+    )
+    assert "LongActionButtonNameNumber_001" in rendered
+    assert "LongActionButtonNameNumber_160" in rendered
+    assert "Final Re-check Targets (1)" in rendered
+    assert "Deferred / Exhausted (1)" in rendered
+
+
+def test_planner_transient_error_retries_once_and_recovers() -> None:
+    from backend.app.agent.planner_agent import ChecklistItem, SupervisorTurnDecision
+
+    class _FlakyOncePlanner:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def decide_next_turn(self, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("503 transient gateway blip")
+            return (
+                SupervisorTurnDecision(
+                    thought="Recovered cleanly",
+                    decision="finish",
+                    active_task_id="T1",
+                    checklist_updates=[ChecklistItem(id="T1", title="Smoke", status="done")],
+                    completion_summary="Recovered",
+                ),
+                "stub-model",
+            )
+
+    planner = _FlakyOncePlanner()
+    graph = build_swarm_graph(
+        planner_agent=planner,
+        persona_agent=_StubPersona([]),
+        navigator_agent=_StubNavigator(lambda s, c: ({"scenario_id": "T1", "overall_status": "passed", "steps": [], "failures": []}, [])),
+        triage_agent=_StubTriage("CONSOLE_EXCEPTION", False),
+        healing_agent=_StubHealing(),
+    )
+    out = graph.invoke({"target_url": "https://site.test", "max_turns": 4}, config={"recursion_limit": 40})
+    assert planner.attempts == 2
+    assert out["supervisor_phase"] == "done"
+    assert out["test_plan"]["summary"] == "Recovered"
+
+
 if __name__ == "__main__":
     test_closed_loop_healing_and_persona_assignment()
     test_real_bug_skips_healing_and_retry()
@@ -2072,4 +2449,9 @@ if __name__ == "__main__":
     test_stream_manager_evicts_completed_but_keeps_running()
     test_trace_manager_evicts_traces_and_prunes_videos()
     test_queued_swarm_run_cancel_does_not_leak_semaphore()
-    print("OK: 37/37 supervisor swarm tests passed")
+    test_option_a_exhausts_continues_and_final_recheck_permanently_stops_on_second_fail()
+    test_final_recheck_pass_recovers_deferred_failure()
+    test_duplicate_exhausts_stuck_control_and_continues_to_next_untested()
+    test_full_history_and_dom_have_no_truncation_caps()
+    test_planner_transient_error_retries_once_and_recovers()
+    print("OK: 42/42 supervisor swarm tests passed")

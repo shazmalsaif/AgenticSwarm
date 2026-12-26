@@ -36,12 +36,15 @@ class ChecklistItem(BaseModel):
 
 
 class PlannerMemory(BaseModel):
-    """Temporary per-run state memory tracking planned tasks, outcomes, and exercised actions."""
+    """Temporary per-run state memory tracking planned tasks, full history, and deferred failures."""
 
     checklist: list[ChecklistItem] = Field(default_factory=list)
     action_log: list[str] = Field(default_factory=list)
     executed_signatures: list[str] = Field(default_factory=list)
     discovered_issues: list[str] = Field(default_factory=list)
+    deferred_failures: list[dict[str, Any]] = Field(default_factory=list)
+    permanently_failed: list[str] = Field(default_factory=list)
+    visited_urls: list[str] = Field(default_factory=list)
 
     def apply_updates(self, updates: list[ChecklistItem]) -> None:
         by_id = {item.id: idx for idx, item in enumerate(self.checklist)}
@@ -57,7 +60,7 @@ class PlannerMemory(BaseModel):
                     status=upd.status,
                     result_note=(upd.result_note or existing.result_note).strip(),
                 )
-            elif len(self.checklist) < 100:
+            else:
                 self.checklist.append(
                     ChecklistItem(
                         id=tid,
@@ -72,8 +75,6 @@ class PlannerMemory(BaseModel):
         clean = (entry or "").strip()
         if clean:
             self.action_log.append(clean)
-            if len(self.action_log) > 100:
-                self.action_log = self.action_log[-100:]
 
     def to_prompt_text(self) -> str:
         lines: list[str] = []
@@ -84,14 +85,25 @@ class PlannerMemory(BaseModel):
                 lines.append(f"- [{item.status.upper()}] {item.id}: {item.title}{note}")
         else:
             lines.append("Checklist: (empty — create initial E2E tasks covering major visible interactive areas)")
+        if self.visited_urls:
+            lines.append("Visited URLs: " + ", ".join(self.visited_urls))
         if self.action_log:
-            lines.append("Recent Outcomes:")
-            for entry in self.action_log[-25:]:
+            lines.append(f"Full Action & Outcome History ({len(self.action_log)}):")
+            for entry in self.action_log:
                 lines.append(f"- {entry}")
         if self.discovered_issues:
             lines.append("Discovered Issues:")
-            for issue in self.discovered_issues[-12:]:
+            for issue in self.discovered_issues:
                 lines.append(f"- {issue}")
+        if self.deferred_failures:
+            lines.append("Deferred / Exhausted Failures (will retry ONCE at end of run):")
+            for item in self.deferred_failures:
+                tid = item.get("task_id") or "TASK"
+                title = item.get("title") or tid
+                reason = item.get("reason") or "exhausted"
+                lines.append(f"- {tid}: {title} — {reason}")
+        if self.permanently_failed:
+            lines.append("Permanently Failed (DO NOT retry): " + ", ".join(self.permanently_failed))
         return "\n".join(lines)
 
     def to_test_plan_dict(
@@ -194,7 +206,12 @@ class PlannerAgent:
         "theme toggles, accordions, or modals without user-input forms. Emit `decision='request_persona'` with a "
         "concise `persona_brief` (naming the visible form/fields) ONLY when a visible form, login, search, or user "
         "workflow needs synthetic persona data and no suitable persona is listed under `Personas / Synthetic Data`.\n"
-        "6. Set `decision='finish'` with a concise `completion_summary` ONLY when checklist tasks are done/failed/blocked "
+        "6. Full History & Exhausted Failures: `PlannerMemory` contains the FULL chronological history of the run. "
+        "NEVER repeat any task or action already completed in `Full Action & Outcome History`, `Already Tested`, "
+        "`Deferred / Exhausted`, or `Permanently Failed` during the main pass. When notified that `FINAL RE-CHECK PASS` "
+        "is active (after the main pass completes), retry each listed deferred/exhausted item ONCE now; if it passes it "
+        "becomes `done`, and if it fails again it is permanently failed and the run stops.\n"
+        "7. Set `decision='finish'` with a concise `completion_summary` ONLY when checklist tasks are done/failed/blocked "
         "and no high-value `[UNTESTED]` controls remain (or remaining turns are exhausted)."
     )
 
@@ -239,13 +256,20 @@ class PlannerAgent:
         )
 
     @staticmethod
-    def _fit_live_dom(live_dom: str, limit: int = 20000) -> str:
+    def _fit_live_dom(live_dom: str, limit: int = 120000) -> str:
         """Fit live DOM text within budget while preserving tail sections (Already Tested / Viewport Status)."""
         text = live_dom or "No live DOM available"
         if len(text) <= limit:
             return text
         tail_idx = -1
-        for marker in ("\nAlready Tested (", "\nDisabled/Loading (", "\nVisible Viewport & Status Text:"):
+        for marker in (
+            "\nFinal Re-check Targets (",
+            "\nAlready Tested (",
+            "\nDeferred / Exhausted (",
+            "\nPermanently Failed (",
+            "\nDisabled/Loading (",
+            "\nVisible Viewport & Status Text:",
+        ):
             pos = text.find(marker)
             if pos != -1:
                 tail_idx = pos
@@ -287,7 +311,7 @@ class PlannerAgent:
         untested = coverage_summary.get("untested_samples") or []
         coverage_text = f"{total_test}/{total_disc} discovered interactive elements tested."
         if untested:
-            coverage_text += " Untested samples: " + ", ".join(str(x) for x in untested[:12])
+            coverage_text += " Untested samples: " + ", ".join(str(x) for x in untested)
         prompt_input = {
             "target_url": self._normalize_url(target_url),
             "turn_number": turn_number,
@@ -298,7 +322,7 @@ class PlannerAgent:
             "coverage_text": coverage_text,
             "memory_text": memory.to_prompt_text(),
             "last_observation": last_observation or "Initial page load after pre-flight.",
-            "live_dom": self._fit_live_dom(live_dom, limit=20000),
+            "live_dom": self._fit_live_dom(live_dom, limit=120000),
         }
         raw, resolved_model = invoke_with_model_fallback(
             self._react_prompt,
