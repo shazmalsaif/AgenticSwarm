@@ -258,6 +258,8 @@ export default function ConsoleOverviewPage() {
 
   const covTested = selectedLiveRun?.coverage_summary?.total_tested ?? 0;
   const covDiscovered = selectedLiveRun?.coverage_summary?.total_discovered ?? 0;
+  const covExhausted = selectedLiveRun?.coverage_summary?.exhausted_count ?? 0;
+  const covPermFailed = selectedLiveRun?.coverage_summary?.permanently_failed_count ?? 0;
   const covPct = covDiscovered > 0 ? Math.min(100, Math.round((covTested / covDiscovered) * 100)) : 0;
 
   return (
@@ -488,6 +490,11 @@ export default function ConsoleOverviewPage() {
                     <span>Interactive Element Coverage</span>
                     <span className="num">
                       {covTested}/{covDiscovered} ({covPct}%)
+                      {covPermFailed > 0 ? (
+                        <span style={{ color: 'var(--err)' }}> · {covPermFailed} permanently failed</span>
+                      ) : covExhausted > 0 ? (
+                        <span> · {covExhausted} deferred</span>
+                      ) : null}
                     </span>
                   </div>
                   <div className="status-stack-bar" style={{ marginTop: 0 }}>

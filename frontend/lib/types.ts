@@ -131,6 +131,9 @@ export interface CoverageSummary {
   total_tested: number;
   total_discovered: number;
   untested_samples?: string[];
+  exhausted_count?: number;
+  recheck_count?: number;
+  permanently_failed_count?: number;
   visited_urls?: string[];
 }
 

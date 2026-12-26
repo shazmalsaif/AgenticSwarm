@@ -131,7 +131,7 @@ export const PIPELINE_AGENTS: PipelineAgentContract[] = [
     subtitle: 'Route discovery & objective slicing',
     module: 'backend/app/agent/planner_agent.py',
     summary:
-      'Inspects entry routes, DOM landmarks, and user-provided QA objectives to produce structured test scenarios without brittle selectors.',
+      'Maintains full run-history memory to avoid repeating tasks, exhausts failing controls after 2 attempts to continue testing, and runs 1 final end-of-run re-check before marking persistent failures.',
     input: 'Target URL, DOM summary, optional QA objectives',
     output: 'Ordered scenario steps, target routes, persona allocation',
     schema:
